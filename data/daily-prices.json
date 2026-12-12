@@ -1,17 +1,17 @@
 {
  "topics": {
   "usd": {
-   "date": "2026-12-11",
-   "fetched_at": "2026-12-11 09:10",
+   "date": "2026-12-12",
+   "fetched_at": "2026-12-12 08:53",
    "source_name": "سعر السوق العالمي (ExchangeRate-API)",
    "source_url": "https://api.exchangerate-api.com/v4/latest/USD",
    "prices": {
-    "rate": 54.25
+    "rate": 54.24
    }
   },
   "gold": {
-   "date": "2026-12-11",
-   "fetched_at": "2026-12-11 09:10",
+   "date": "2026-12-12",
+   "fetched_at": "2026-12-12 08:53",
    "source_name": "آي صاغة",
    "source_url": "https://market.isagha.com/",
    "prices": {
