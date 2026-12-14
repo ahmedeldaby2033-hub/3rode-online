@@ -1,35 +1,35 @@
 {
  "topics": {
   "usd": {
-   "date": "2026-12-13",
-   "fetched_at": "2026-12-13 09:25",
+   "date": "2026-12-14",
+   "fetched_at": "2026-12-14 09:32",
    "source_name": "سعر السوق العالمي (ExchangeRate-API)",
    "source_url": "https://api.exchangerate-api.com/v4/latest/USD",
    "prices": {
-    "rate": 54.24
+    "rate": 54.09
    }
   },
   "gold": {
-   "date": "2026-12-13",
-   "fetched_at": "2026-12-13 09:25",
+   "date": "2026-12-14",
+   "fetched_at": "2026-12-14 09:32",
    "source_name": "آي صاغة",
    "source_url": "https://market.isagha.com/",
    "prices": {
     "24": {
-     "buy": 6726,
-     "sell": 6783
+     "buy": 6686,
+     "sell": 6743
     },
     "21": {
-     "buy": 5885,
-     "sell": 5935
+     "buy": 5850,
+     "sell": 5900
     },
     "18": {
-     "buy": 5044,
-     "sell": 5087
+     "buy": 5014,
+     "sell": 5057
     },
     "pound": {
-     "buy": 47080,
-     "sell": 47480
+     "buy": 46800,
+     "sell": 47200
     }
    }
   }
