@@ -19,12 +19,20 @@ Flow:
   only a real browser gets through — that's why this needs Playwright.
 
   panel -> POST /harvest-category {token, url, page_from, page_to}
+  -> starts a BACKGROUND job and returns {ok, job_id} immediately;
+     panel polls GET /harvest-status?job_id=... (X-Sync-Token header)
+     for {status: queued|running|done|error, progress, result}.
+     (Synchronous harvest exceeded the ~100s Cloudflare proxy timeout
+     in front of sync.3rde.online for 10 pages — hit live 2026-12-18:
+     panel "Failed to fetch" while the service stayed healthy.)
   -> same Chromium opens each category listing page (Jumia/Noon only,
      max 10 pages per call) and extracts every product card in ONE
      page.evaluate DOM pass: name, price, old_price, url, image,
      rating, rating_count — returned as JSON in ~/workspace/harvest/
      ingest.py raw format. The panel downloads it; Sheet insertion is a
      separate reviewed step (ingest pipeline), never done here.
+     The job queues behind JOB_LOCK (sync/publish) instead of
+     colliding with it; status stays "queued" until the lock frees.
 
 Env vars (set in Coolify):
   SYNC_TOKEN              shared secret the admin panel sends
@@ -612,9 +620,11 @@ def _harvest_one_page(ctx, base_url, store, page):
                 pass
 
 
-def _harvest_category_once(base_url, store, page_from, page_to):
+def _harvest_category_once(base_url, store, page_from, page_to,
+                           progress=None):
     """Worker-thread body: one context for the whole batch, small gap
-    between pages so the store never sees a burst."""
+    between pages so the store never sees a burst. progress(done) is
+    called after each page so the panel can show «صفحة X من Y»."""
     global _PW_LAST_FETCH
     gap = _PW_MIN_GAP - (time.time() - _PW_LAST_FETCH)
     if gap > 0:
@@ -627,6 +637,11 @@ def _harvest_category_once(base_url, store, page_from, page_to):
                 time.sleep(_PW_MIN_GAP)
             pages.append(_harvest_one_page(ctx, base_url, store, page))
             _PW_LAST_FETCH = time.time()
+            if progress is not None:
+                try:
+                    progress(len(pages))
+                except Exception:
+                    pass
     finally:
         try:
             ctx.close()
@@ -637,12 +652,75 @@ def _harvest_category_once(base_url, store, page_from, page_to):
             "total_cards": sum(p["count"] for p in pages)}
 
 
-def harvest_category(base_url, store, page_from, page_to):
-    """Submit to the dedicated Playwright thread and wait (10 pages of
-    slow pages can take minutes; the panel shows a waiting status)."""
+def harvest_category(base_url, store, page_from, page_to, progress=None):
+    """Submit to the dedicated Playwright thread and wait. Called from
+    the harvest job thread (never from an HTTP request thread — a
+    10-page harvest outlives the Cloudflare proxy timeout)."""
     return _PW_EXECUTOR.submit(
         _harvest_category_once, base_url, store,
-        page_from, page_to).result(timeout=900)
+        page_from, page_to, progress).result(timeout=900)
+
+
+# ------------------------------------------------------- harvest jobs
+# Async wrapper around harvest_category: POST starts a job, the panel
+# polls GET /harvest-status. Jobs live in memory only (a redeploy
+# loses them; the panel then gets 404 and the user re-runs). The job
+# thread queues behind JOB_LOCK — the same lock /sync and
+# /publish-prices hold — so a harvest never runs while a sync/publish
+# is building/pushing, and vice versa. (Previously POST returned 409
+# when busy; queueing replaces the manual retry, status "queued"
+# tells the panel why nothing has started yet.)
+HARVEST_JOBS = {}
+_HARVEST_JOBS_LOCK = threading.Lock()
+HARVEST_JOBS_KEEP = 10          # finished jobs retained for polling
+HARVEST_JOB_TTL_S = 3600        # finished job expiry
+
+
+def _prune_harvest_jobs():
+    """Drop expired finished jobs; cap retained finished jobs.
+    Queued/running jobs are never pruned. Caller holds the lock."""
+    now = time.time()
+    finished = []
+    for job_id, job in list(HARVEST_JOBS.items()):
+        if job["status"] in ("done", "error"):
+            if now - job.get("finished_at", now) > HARVEST_JOB_TTL_S:
+                del HARVEST_JOBS[job_id]
+            else:
+                finished.append((job.get("finished_at", 0), job_id))
+    finished.sort()
+    while len(finished) > HARVEST_JOBS_KEEP:
+        del HARVEST_JOBS[finished.pop(0)[1]]
+
+
+def _run_harvest_job(job, base_url, store, page_from, page_to):
+    with JOB_LOCK:  # queue behind sync/publish (status stays queued)
+        job["status"] = "running"
+        job["started_at"] = time.time()
+        try:
+            job["result"] = harvest_category(
+                base_url, store, page_from, page_to,
+                progress=lambda done: job.__setitem__("pages_done", done))
+            job["pages_done"] = job["pages_total"]
+            job["status"] = "done"
+        except Exception as e:  # noqa: BLE001 - reported via status poll
+            job["status"] = "error"
+            job["error"] = str(e)[:500]
+        job["finished_at"] = time.time()
+    with _HARVEST_JOBS_LOCK:
+        _prune_harvest_jobs()
+
+
+def start_harvest_job(base_url, store, page_from, page_to):
+    job = {"id": uuid.uuid4().hex, "status": "queued",
+           "pages_done": 0, "pages_total": page_to - page_from + 1,
+           "result": None, "error": None, "created_at": time.time()}
+    with _HARVEST_JOBS_LOCK:
+        _prune_harvest_jobs()
+        HARVEST_JOBS[job["id"]] = job
+    threading.Thread(target=_run_harvest_job,
+                     args=(job, base_url, store, page_from, page_to),
+                     daemon=True).start()
+    return job
 
 
 def log(job, step):
@@ -987,7 +1065,7 @@ class Handler(BaseHTTPRequestHandler):
         # so the webhook must allow cross-origin calls from it.
         self.send_header("Access-Control-Allow-Origin", "*")
         self.send_header("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
-        self.send_header("Access-Control-Allow-Headers", "Content-Type")
+        self.send_header("Access-Control-Allow-Headers", "Content-Type, X-Sync-Token")
         self.send_header("Content-Length", str(len(body)))
         self.end_headers()
         self.wfile.write(body)
@@ -996,7 +1074,7 @@ class Handler(BaseHTTPRequestHandler):
         self.send_response(204)
         self.send_header("Access-Control-Allow-Origin", "*")
         self.send_header("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
-        self.send_header("Access-Control-Allow-Headers", "Content-Type")
+        self.send_header("Access-Control-Allow-Headers", "Content-Type, X-Sync-Token")
         self.send_header("Content-Length", "0")
         self.end_headers()
 
@@ -1011,6 +1089,29 @@ class Handler(BaseHTTPRequestHandler):
     def do_GET(self):
         if self.path == "/health":
             return self._json(200, {"ok": True})
+        if self.path.startswith("/harvest-status"):
+            from urllib.parse import parse_qs, urlparse
+            qs = parse_qs(urlparse(self.path).query)
+            token = (self.headers.get("X-Sync-Token")
+                     or (qs.get("token") or [""])[0])
+            if not SYNC_TOKEN or not hmac.compare_digest(
+                    str(token), SYNC_TOKEN):
+                return self._json(401, {"ok": False,
+                                        "error": "unauthorized"})
+            job_id = (qs.get("job_id") or qs.get("job") or [""])[0]
+            with _HARVEST_JOBS_LOCK:
+                _prune_harvest_jobs()
+                job = HARVEST_JOBS.get(job_id)
+            if not job:
+                return self._json(404, {"ok": False,
+                                        "error": "harvest job not found"})
+            return self._json(200, {
+                "ok": True, "job_id": job["id"],
+                "status": job["status"],
+                "progress": {"pages_done": job["pages_done"],
+                             "pages_total": job["pages_total"]},
+                "result": job.get("result"),
+                "error": job.get("error")})
         if self.path.startswith("/sync-status"):
             job_id = self.path.split("job=", 1)[-1].split("&")[0]
             job = JOBS.get(job_id)
@@ -1063,22 +1164,15 @@ class Handler(BaseHTTPRequestHandler):
                     "ok": False,
                     "error": "max " + str(HARVEST_MAX_PAGES)
                     + " pages per harvest call"})
-            # Shared with /sync and /publish-prices: a harvest must never
-            # run while a sync/publish job is building/pushing (and vice
-            # versa — those jobs queue behind the harvest).
-            if not JOB_LOCK.acquire(timeout=5):
-                return self._json(409, {
-                    "ok": False,
-                    "error": "busy: a sync/publish job is running — "
-                    "retry when it finishes"})
-            try:
-                result = harvest_category(base_url, store,
-                                          page_from, page_to)
-            except Exception as e:  # noqa: BLE001 - report to the panel
-                return self._json(200, {"ok": False, "error": str(e)})
-            finally:
-                JOB_LOCK.release()
-            return self._json(200, result)
+            # Async: a 10-page harvest takes minutes, past the ~100s
+            # Cloudflare proxy timeout — start a background job and
+            # let the panel poll /harvest-status. The job queues
+            # behind JOB_LOCK (sync/publish) inside its own thread.
+            job = start_harvest_job(base_url, store, page_from, page_to)
+            return self._json(200, {"ok": True, "job_id": job["id"],
+                                    "job": job["id"],
+                                    "status": job["status"],
+                                    "pages_total": job["pages_total"]})
         if self.path == "/publish-prices":
             payload = self._read_json()
             token = str(payload.get("token") or "")

@@ -200,17 +200,22 @@ def test_dom():
 
 # ------------------------------------------------------------ HTTP smoke
 def test_http():
+    import time
     calls = []
 
-    def fake_harvest(base_url, store, page_from, page_to):
+    def fake_harvest(base_url, store, page_from, page_to, progress=None):
         calls.append((base_url, store, page_from, page_to))
+        pages = []
+        for page in range(page_from, page_to + 1):
+            pages.append({"page": page, "count": 1, "cards": [
+                {"name": "x", "price": 100, "old_price": None,
+                 "url": "https://www.jumia.com.eg/ar/x-1.html",
+                 "image": "", "rating": None, "rating_count": None,
+                 "page": page}]})
+            if progress is not None:
+                progress(len(pages))
         return {"ok": True, "url": base_url, "store": store,
-                "pages": [{"page": page_from, "count": 1, "cards": [
-                    {"name": "x", "price": 100, "old_price": None,
-                     "url": "https://www.jumia.com.eg/ar/x-1.html",
-                     "image": "", "rating": None, "rating_count": None,
-                     "page": page_from}]}],
-                "total_cards": 1}
+                "pages": pages, "total_cards": len(pages)}
 
     real = server.harvest_category
     server.harvest_category = fake_harvest
@@ -218,10 +223,11 @@ def test_http():
     port = httpd.server_address[1]
     t = threading.Thread(target=httpd.serve_forever, daemon=True)
     t.start()
+    base = "http://127.0.0.1:" + str(port)
 
     def post(payload):
         req = urllib.request.Request(
-            "http://127.0.0.1:" + str(port) + "/harvest-category",
+            base + "/harvest-category",
             data=json.dumps(payload).encode("utf-8"),
             headers={"Content-Type": "application/json"}, method="POST")
         try:
@@ -229,6 +235,26 @@ def test_http():
                 return resp.status, json.loads(resp.read().decode("utf-8"))
         except urllib.error.HTTPError as e:
             return e.code, json.loads(e.read().decode("utf-8"))
+
+    def status(job_id, token="test-token-not-a-secret", header=True):
+        req = urllib.request.Request(
+            base + "/harvest-status?job_id=" + job_id,
+            headers={"X-Sync-Token": token} if header else {})
+        try:
+            with urllib.request.urlopen(req, timeout=10) as resp:
+                return resp.status, json.loads(resp.read().decode("utf-8"))
+        except urllib.error.HTTPError as e:
+            return e.code, json.loads(e.read().decode("utf-8"))
+
+    def wait_done(job_id, timeout=10):
+        deadline = time.time() + timeout
+        body = {}
+        while time.time() < deadline:
+            code, body = status(job_id)
+            if code == 200 and body.get("status") in ("done", "error"):
+                return code, body
+            time.sleep(0.05)
+        return 0, body
 
     try:
         code, body = post({"url": "https://www.jumia.com.eg/ar/smartphones/",
@@ -248,23 +274,73 @@ def test_http():
                            "url": "https://www.jumia.com.eg/ar/smartphones/",
                            "page_from": 5, "page_to": 3})
         check("http reversed range -> 400", code == 400, (code, body))
+
+        # Async lifecycle: POST returns a job immediately, polling
+        # reaches done with the same result payload shape as before.
         code, body = post({"token": "test-token-not-a-secret",
                            "url": "https://www.jumia.com.eg/ar/smartphones/",
                            "page_from": 1, "page_to": 5})
-        check("http ok -> 200 total_cards",
-              code == 200 and body.get("total_cards") == 1, (code, body))
+        check("http start -> 200 job_id",
+              code == 200 and bool(body.get("job_id"))
+              and body.get("pages_total") == 5, (code, body))
+        job_id = body.get("job_id", "")
+        code, body = wait_done(job_id)
+        check("http poll -> done",
+              code == 200 and body.get("status") == "done", (code, body))
+        check("http done progress full",
+              body.get("progress") == {"pages_done": 5, "pages_total": 5},
+              body.get("progress"))
+        result = body.get("result") or {}
+        check("http done result shape",
+              result.get("ok") is True
+              and result.get("total_cards") == 5
+              and len(result.get("pages") or []) == 5
+              and result["pages"][0]["cards"][0]["page"] == 1, result)
         check("http stub called with range",
               calls and calls[-1][2:] == (1, 5), calls)
-        # JOB_LOCK held (sync running) -> 409, harvest never collides
+
+        # Status auth + unknown job
+        code, body = status(job_id, header=False)
+        check("status no token -> 401", code == 401, (code, body))
+        code, body = status(job_id, token="wrong")
+        check("status wrong token -> 401", code == 401, (code, body))
+        code, body = status("no-such-job")
+        check("status unknown job -> 404", code == 404, (code, body))
+
+        # JOB_LOCK held (sync running): job queues instead of
+        # colliding, then runs to done once the lock frees.
         server.JOB_LOCK.acquire()
         try:
             code, body = post(
                 {"token": "test-token-not-a-secret",
                  "url": "https://www.jumia.com.eg/ar/smartphones/",
                  "page_from": 1, "page_to": 1})
-            check("http busy lock -> 409", code == 409, (code, body))
+            check("http busy lock -> queued job",
+                  code == 200 and bool(body.get("job_id")), (code, body))
+            queued_id = body.get("job_id", "")
+            time.sleep(0.3)
+            code, body = status(queued_id)
+            check("status while lock held -> queued",
+                  code == 200 and body.get("status") == "queued"
+                  and body["progress"]["pages_done"] == 0, (code, body))
         finally:
             server.JOB_LOCK.release()
+        code, body = wait_done(queued_id)
+        check("queued job completes after lock frees",
+              code == 200 and body.get("status") == "done", (code, body))
+
+        # Job error surfaces via status, not a hung poll.
+        def boom(*a, **k):
+            raise RuntimeError("browser exploded")
+        server.harvest_category = boom
+        code, body = post({"token": "test-token-not-a-secret",
+                           "url": "https://www.jumia.com.eg/ar/smartphones/",
+                           "page_from": 1, "page_to": 1})
+        code, body = wait_done(body.get("job_id", ""))
+        check("job error -> status error",
+              code == 200 and body.get("status") == "error"
+              and "browser exploded" in (body.get("error") or ""),
+              (code, body))
     finally:
         httpd.shutdown()
         server.harvest_category = real

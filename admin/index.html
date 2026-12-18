@@ -890,7 +890,7 @@ function setAdminTheme(v){ try{ localStorage.setItem("r3de_admin_theme", v || ""
 
   <section class="tab" id="tab-harvest">
     <div class="card"><h2>حصاد المنتجات من أقسام المتاجر 🌾</h2>
-      <p class="hint">يجمع كروت المنتجات (الاسم، السعر، السعر القديم، الرابط، الصورة، التقييم) من صفحات قسم كامل في جوميا أو نون دفعة واحدة — حتى 10 صفحات في المرة (نحو 400 منتج من جوميا / 500 من نون) — عبر خدمة المزامنة بمتصفح حقيقي. النتيجة تُنزَّل ملف JSON بصيغة خط المعالجة (ingest.py)؛ الإدخال إلى الشيت خطوة لاحقة منفصلة بعد مراجعة الدفعة، ولا يحدث من هنا. الحصاد لا يعمل أثناء «مزامنة الآن» أو النشر التلقائي للأسعار حتى لا يتعارض معهما.</p>
+      <p class="hint">يجمع كروت المنتجات (الاسم، السعر، السعر القديم، الرابط، الصورة، التقييم) من صفحات قسم كامل في جوميا أو نون دفعة واحدة — حتى 10 صفحات في المرة (نحو 400 منتج من جوميا / 500 من نون) — عبر خدمة المزامنة بمتصفح حقيقي. النتيجة تُنزَّل ملف JSON بصيغة خط المعالجة (ingest.py)؛ الإدخال إلى الشيت خطوة لاحقة منفصلة بعد مراجعة الدفعة، ولا يحدث من هنا. لو «مزامنة الآن» أو النشر التلقائي للأسعار يعمل، ينتظر الحصاد دوره ويبدأ بعده تلقائياً. الحصاد يعمل في الخلفية على السيرفر واللوحة تعرض تقدّمه صفحة بصفحة — اترك التبويب مفتوحاً حتى يكتمل وتنزّل النتيجة.</p>
       <p><label>القسم: </label><select id="hv-preset" onchange="document.getElementById('hv-custom-wrap').style.display = this.value==='custom' ? '' : 'none'">
         <option value="https://www.jumia.com.eg/ar/smartphones/" data-file="jumia-smartphones">موبايلات جوميا</option>
         <option value="https://www.jumia.com.eg/ar/air-conditioning/" data-file="jumia-air-conditioning">تكييفات جوميا</option>
@@ -3667,11 +3667,35 @@ async function setupDailyBuyLinksCheck(){
 }
 
 /* ---------------- category harvest (harvest-category) ----------------
-   Bulk listing harvest via the sync app: one call = up to 10 category
+   Bulk listing harvest via the sync app: one job = up to 10 category
    pages from Jumia/Noon, cards returned in ingest.py raw format.
+   Async job + polling: a 10-page harvest takes minutes, past the
+   Cloudflare proxy timeout, so POST only starts the job and the
+   panel polls /harvest-status every 5s for progress/result.
    Download-only here — Sheet insertion is the separate ingest step. */
 var HARVEST = {running: false, cards: [], fileBase: "harvest", from: 1, to: 1};
 function hvSay(t){ var el = document.getElementById("hv-status"); if(el) el.innerHTML = t; }
+function hvRenderResult(j){
+  var summary = [];
+  (j.pages || []).forEach(function(p){
+    if(p.error) summary.push("صفحة " + p.page + ": خطأ — " + p.error);
+    else summary.push("صفحة " + p.page + ": " + p.count + " منتج");
+    (p.cards || []).forEach(function(c){ HARVEST.cards.push(c); });
+  });
+  hvSay("اكتمل الحصاد: <b>" + HARVEST.cards.length + " منتج</b> — " + esc(summary.join(" · ")) +
+    (HARVEST.cards.length ? " — نزّل JSON ثم مرّره على خط المعالجة (ingest.py) للمراجعة والإدخال." : ""));
+  var preview = HARVEST.cards.slice(0, 100);
+  document.getElementById("hv-results").innerHTML = preview.length
+    ? "<table><tr><th>الاسم</th><th>السعر</th><th>السعر القديم</th><th>صفحة</th><th>الرابط</th></tr>" +
+      preview.map(function(c){
+        return "<tr><td>" + esc(c.name) + "</td><td>" + (c.price != null ? Number(c.price).toLocaleString("en-US") : "—") +
+          "</td><td>" + (c.old_price != null ? Number(c.old_price).toLocaleString("en-US") : "—") +
+          "</td><td>" + esc(c.page) + "</td><td dir='ltr'><a href='" + esc(c.url) + "' target='_blank' rel='noopener'>" + esc(c.url) + "</a></td></tr>";
+      }).join("") + "</table>" +
+      (HARVEST.cards.length > preview.length ? "<p class='hint'>معاينة أول " + preview.length + " من " + HARVEST.cards.length + " — الملف المنزَّل يحمل الكل.</p>" : "")
+    : "لا منتجات — راجع أخطاء الصفحات أعلاه (حظر مؤقت من المتجر؟ جرّب بعد قليل أو مصدراً آخر).";
+  if(HARVEST.cards.length) document.getElementById("btn-download-harvest").style.display = "";
+}
 async function runHarvest(){
   var wh = getWebhook();
   if(!wh.url || !wh.token){ hvSay('<span class="error">اربط خدمة المزامنة أولاً من تبويب «الإعداد والربط» (رابط الخدمة + SYNC_TOKEN) — الحصاد يتم عبرها.</span>'); return; }
@@ -3691,30 +3715,46 @@ async function runHarvest(){
   HARVEST.from = from; HARVEST.to = to;
   document.getElementById("btn-run-harvest").style.display = "none";
   document.getElementById("btn-download-harvest").style.display = "none";
-  hvSay("جارٍ حصاد الصفحات " + from + "–" + to + "… قد يستغرق دقيقة أو أكثر (متصفح حقيقي يفتح كل صفحة). اترك التبويب مفتوحاً.");
+  hvSay("جارٍ بدء حصاد الصفحات " + from + "–" + to + "… اترك التبويب مفتوحاً.");
   try{
     var f = await fetch(wh.url + "/harvest-category", {method: "POST", headers: {"Content-Type": "application/json"}, body: JSON.stringify({token: wh.token, url: url, page_from: from, page_to: to})});
     var j = await f.json();
-    if(!j.ok){ hvSay('<span class="error">فشل الحصاد: ' + esc(j.error || ("HTTP " + f.status)) + '</span>'); return; }
-    var summary = [];
-    (j.pages || []).forEach(function(p){
-      if(p.error) summary.push("صفحة " + p.page + ": خطأ — " + p.error);
-      else summary.push("صفحة " + p.page + ": " + p.count + " منتج");
-      (p.cards || []).forEach(function(c){ HARVEST.cards.push(c); });
-    });
-    hvSay("اكتمل الحصاد: <b>" + HARVEST.cards.length + " منتج</b> — " + esc(summary.join(" · ")) +
-      (HARVEST.cards.length ? " — نزّل JSON ثم مرّره على خط المعالجة (ingest.py) للمراجعة والإدخال." : ""));
-    var preview = HARVEST.cards.slice(0, 100);
-    document.getElementById("hv-results").innerHTML = preview.length
-      ? "<table><tr><th>الاسم</th><th>السعر</th><th>السعر القديم</th><th>صفحة</th><th>الرابط</th></tr>" +
-        preview.map(function(c){
-          return "<tr><td>" + esc(c.name) + "</td><td>" + (c.price != null ? Number(c.price).toLocaleString("en-US") : "—") +
-            "</td><td>" + (c.old_price != null ? Number(c.old_price).toLocaleString("en-US") : "—") +
-            "</td><td>" + esc(c.page) + "</td><td dir='ltr'><a href='" + esc(c.url) + "' target='_blank' rel='noopener'>" + esc(c.url) + "</a></td></tr>";
-        }).join("") + "</table>" +
-        (HARVEST.cards.length > preview.length ? "<p class='hint'>معاينة أول " + preview.length + " من " + HARVEST.cards.length + " — الملف المنزَّل يحمل الكل.</p>" : "")
-      : "لا منتجات — راجع أخطاء الصفحات أعلاه (حظر مؤقت من المتجر؟ جرّب بعد قليل أو مصدراً آخر).";
-    if(HARVEST.cards.length) document.getElementById("btn-download-harvest").style.display = "";
+    if(!j.ok || !j.job_id){ hvSay('<span class="error">فشل بدء الحصاد: ' + esc(j.error || ("HTTP " + f.status)) + '</span>'); return; }
+    var total = to - from + 1;
+    var pollFails = 0;
+    var deadline = Date.now() + 20 * 60 * 1000;  // 20 min hard cap
+    while(Date.now() < deadline){
+      await new Promise(function(r){ setTimeout(r, 5000); });
+      var s;
+      try{
+        var sf = await fetch(wh.url + "/harvest-status?job_id=" + encodeURIComponent(j.job_id),
+          {headers: {"X-Sync-Token": wh.token}});
+        s = await sf.json();
+        if(!s.ok) throw new Error(s.error || ("HTTP " + sf.status));
+        pollFails = 0;
+      }catch(e){
+        pollFails++;
+        if(pollFails >= 6){
+          hvSay('<span class="error">انقطع الاتصال بخدمة المزامنة أثناء متابعة الحصاد (' + esc(e.message) + ') — الحصاد نفسه قد يكون ما زال يعمل على السيرفر؛ انتظر دقيقة ثم أعد المحاولة.</span>');
+          return;
+        }
+        hvSay("جارٍ الحصاد… (تعذّر تحديث الحالة، إعادة محاولة " + pollFails + " من 6) اترك التبويب مفتوحاً.");
+        continue;
+      }
+      var done = (s.progress && s.progress.pages_done) || 0;
+      if(s.status === "queued"){
+        hvSay("الحصاد في الانتظار — مزامنة أو نشر آخر يعمل الآن، وسيبدأ الحصاد بعده تلقائياً. اترك التبويب مفتوحاً.");
+      }else if(s.status === "running"){
+        hvSay("جارٍ الحصاد: صفحة <b>" + Math.min(done + 1, total) + " من " + total + "</b>… (متصفح حقيقي يفتح كل صفحة) اترك التبويب مفتوحاً.");
+      }else if(s.status === "done"){
+        hvRenderResult(s.result || {});
+        return;
+      }else if(s.status === "error"){
+        hvSay('<span class="error">فشل الحصاد: ' + esc(s.error || "خطأ غير معروف") + '</span>');
+        return;
+      }
+    }
+    hvSay('<span class="error">تجاوز الحصاد 20 دقيقة دون نتيجة — راجع حالة خدمة المزامنة ثم أعد المحاولة بدفعات أصغر.</span>');
   }catch(e){
     hvSay('<span class="error">فشل الاتصال بخدمة المزامنة: ' + esc(e.message) + '</span>');
   }finally{
