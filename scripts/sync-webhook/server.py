@@ -39,6 +39,7 @@ import subprocess
 import threading
 import time
 import uuid
+from datetime import datetime, timedelta, timezone
 from concurrent.futures import ThreadPoolExecutor
 
 # Stealth patches (webdriver flag, plugins, languages...) applied to every
@@ -80,6 +81,9 @@ LAYOUTS = ("classic", "rows", "deals", "store", "compact", "luxury",
            "fullrows", "quick")
 
 JOBS = {}
+# One repo-mutating job at a time: a manual «مزامنة الآن» and the
+# 07:30 auto-publish must never build/push in the same clone together.
+JOB_LOCK = threading.Lock()
 
 # ------------------------------------------------------------------ price fetch
 # One Chromium browser for the whole process, one fetch at a time, with a
@@ -549,6 +553,88 @@ def do_sync(job, payload):
         log(job, "خطأ: " + str(e))
 
 
+def _cairo_today():
+    """Today's date in Cairo (UTC+2 year-round since 2023 DST rules
+    aside, zoneinfo when available, fixed +2 fallback)."""
+    try:
+        from zoneinfo import ZoneInfo
+        return datetime.now(ZoneInfo("Africa/Cairo")).date().isoformat()
+    except Exception:  # noqa: BLE001
+        return datetime.now(timezone(timedelta(hours=2))).date().isoformat()
+
+
+def prices_are_fresh(data):
+    """True only when every topic in daily-prices.json is dated today
+    (Cairo). A stale file must never be published under a fresh deploy:
+    the daily fetcher already refuses to write a stale price with a new
+    date, and this is the matching guard on the publish side."""
+    today = _cairo_today()
+    topics = (data or {}).get("topics") or {}
+    if not topics:
+        return False
+    return all(str(t.get("date") or "") == today
+               for t in topics.values() if isinstance(t, dict))
+
+
+def do_publish_prices(job):
+    """Rebuild + deploy only the daily gold/USD price pages.
+
+    Called by the daily-prices GitHub workflow right after it commits
+    fresh data/daily-prices.json. No Sheet payload: prices data is
+    already in the repo. Idempotent — no diff, no deploy."""
+    try:
+        ensure_repo(job)
+        dp = os.path.join(WORKDIR, "data", "daily-prices.json")
+        data = json.load(open(dp, encoding="utf-8"))
+        if not prices_are_fresh(data):
+            dates = {k: v.get("date") for k, v in
+                     (data.get("topics") or {}).items()
+                     if isinstance(v, dict)}
+            raise RuntimeError(
+                "أسعار قديمة — لن تُنشر: " + json.dumps(dates)
+                + " (اليوم " + _cairo_today() + " القاهرة)")
+        log(job, "بناء صفحات الأسعار اليومية…")
+        r = run(["python3", "scripts/build.py"], cwd=WORKDIR, timeout=900)
+        if r.returncode != 0:
+            raise RuntimeError("build.py failed: "
+                               + ((r.stdout or "") + (r.stderr or ""))[-800:])
+        # Stage ONLY price pages + sitemap. A full rebuild can touch
+        # unrelated pages (timestamps); those changes are discarded so
+        # the daily publish never carries anything but the prices.
+        env = git_env()
+        run(["git", "add", "site/prices", "site/sitemap.xml"],
+            cwd=WORKDIR, env=env)
+        if run(["git", "diff", "--cached", "--quiet"],
+               cwd=WORKDIR).returncode == 0:
+            run(["git", "checkout", "--", "."], cwd=WORKDIR, env=env)
+            job["status"] = "done"
+            job["result"] = {"pushed": False, "deployed": False,
+                             "note": "prices already published"}
+            log(job, "الأسعار منشورة بالفعل — لا تغييرات")
+            return
+        msg = "publish prices: " + _cairo_today()
+        r = run(["git", "commit", "-m", msg], cwd=WORKDIR, env=env)
+        if r.returncode != 0:
+            raise RuntimeError("git commit failed: " + r.stderr[-500:])
+        # Discard every other rebuild side-effect before pushing.
+        run(["git", "checkout", "--", "."], cwd=WORKDIR, env=env)
+        r = run(["git", "push", "origin", REPO_BRANCH], cwd=WORKDIR,
+                env=env, timeout=300)
+        if r.returncode != 0:
+            raise RuntimeError("git push failed: " + r.stderr[-500:])
+        log(job, "تم رفع صفحات الأسعار إلى GitHub")
+        result = {"pushed": True, "deployed": trigger_deploy(job)}
+        if result["deployed"]:
+            result["indexnow"] = submit_indexnow(job)
+        job["status"] = "done"
+        job["result"] = result
+        log(job, "اكتمل نشر الأسعار اليومية ✓")
+    except Exception as e:  # noqa: BLE001 - report to the caller
+        job["status"] = "error"
+        job["error"] = str(e)
+        log(job, "خطأ: " + str(e))
+
+
 class Handler(BaseHTTPRequestHandler):
     def _json(self, code, obj):
         body = json.dumps(obj, ensure_ascii=False).encode("utf-8")
@@ -614,6 +700,21 @@ class Handler(BaseHTTPRequestHandler):
             except Exception as e:  # noqa: BLE001 - report to the panel
                 return self._json(200, {"ok": False, "error": str(e)})
             return self._json(200, {"ok": True, **data})
+        if self.path == "/publish-prices":
+            payload = self._read_json()
+            token = str(payload.get("token") or "")
+            if not SYNC_TOKEN or not hmac.compare_digest(
+                    token, SYNC_TOKEN):
+                return self._json(401, {"ok": False, "error": "unauthorized"})
+            job = {"id": uuid.uuid4().hex, "status": "running",
+                   "steps": [], "result": None, "error": None}
+            JOBS[job["id"]] = job
+
+            def _run_publish():
+                with JOB_LOCK:
+                    do_publish_prices(job)
+            threading.Thread(target=_run_publish, daemon=True).start()
+            return self._json(200, {"ok": True, "job": job["id"]})
         if self.path != "/sync":
             return self._json(404, {"ok": False, "error": "not found"})
         payload = self._read_json()
@@ -627,8 +728,10 @@ class Handler(BaseHTTPRequestHandler):
         job = {"id": uuid.uuid4().hex, "status": "running", "steps": [],
                "result": None, "error": None}
         JOBS[job["id"]] = job
-        threading.Thread(target=do_sync, args=(job, payload),
-                         daemon=True).start()
+        def _run_sync():
+            with JOB_LOCK:
+                do_sync(job, payload)
+        threading.Thread(target=_run_sync, daemon=True).start()
         return self._json(200, {"ok": True, "job": job["id"]})
 
     def log_message(self, *args):  # keep stdout for job logs only

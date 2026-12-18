@@ -1022,9 +1022,17 @@ def build_index():
                    "itemListElement": [
                        {"@type": "ListItem", "position": i + 1,
                         "item": {"@type": "Product", "name": m.name_ar,
+                                 "image": abs_image(m),
+                                 "brand": {"@type": "Brand", "name": m.brand},
+                                 "description": (f"سعر {m.name_ar} في مصر: أرخص سعر "
+                                                 f"{fmt_price(m.cheapest_price)} جنيه. "
+                                                 "قارن الأسعار بين جوميا وأمازون ونون."),
                                  "url": BASE_URL + f"/mobiles/{m.slug}/",
                                  "offers": {"@type": "Offer", "price": m.cheapest_price,
-                                            "priceCurrency": "EGP"}}}
+                                            "priceCurrency": "EGP",
+                                            "availability": ("https://schema.org/InStock" if m.in_stock
+                                                             else "https://schema.org/OutOfStock"),
+                                            "itemCondition": "https://schema.org/NewCondition"}}}
                        for i, m in enumerate(biggest)]}
     # White Friday banner (2026-11-25): the homepage had NO link to
     # /deals/white-friday/ at all — only /deals/ linked it. The countdown
@@ -1255,6 +1263,8 @@ def build_product(model):
                    "lowPrice": model.cheapest_price,
                    "highPrice": max(o["price"] for o in offers_ld),
                    "priceCurrency": "EGP", "offerCount": len(offers_ld),
+                   "availability": ("https://schema.org/InStock" if model.in_stock
+                                    else "https://schema.org/OutOfStock"),
                    "offers": offers_ld},
     }
     if model.rating and model.rating_count:
@@ -2684,7 +2694,7 @@ def write_sitemap(pages_meta, news_posts):
     # Audit 2026-11-25: reference the news sitemap only when it actually
     # lists real news (an empty/example-only news sitemap helps no one).
     robots = ("User-agent: *\nAllow: /\nDisallow: /adamwnor/\nDisallow: /search/\n"
-              "Disallow: /compare/\n"
+              "Allow: /search/specs/\nDisallow: /compare/\n"
               f"Sitemap: {BASE_URL}/sitemap.xml\n")
     if news_urls:
         robots += f"Sitemap: {BASE_URL}/news-sitemap.xml\n"
