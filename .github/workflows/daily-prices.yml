@@ -30,3 +30,8 @@ jobs:
           git add data/daily-prices.json data/daily-prices-history.json
           git diff --cached --quiet || git commit -m "daily prices: $(date -u +%F)"
           git push origin main
+      - name: Publish price pages (rebuild + deploy via sync service)
+        run: |
+          curl -fsS -X POST https://sync.3rde.online/publish-prices \
+            -H 'Content-Type: application/json' \
+            -d "{\"token\":\"${{ secrets.SYNC_TOKEN }}\"}"
