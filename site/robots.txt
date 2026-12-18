@@ -2,5 +2,6 @@ User-agent: *
 Allow: /
 Disallow: /adamwnor/
 Disallow: /search/
+Allow: /search/specs/
 Disallow: /compare/
 Sitemap: https://3rde.online/sitemap.xml
