@@ -748,7 +748,7 @@ def footer_html():
     return f"""<footer class="site-footer"><div class="container wide">
 <div class="cols">
 <div><h3>{esc(SITE_NAME)}</h3><p>مقارنة أسعار الهواتف في مصر.</p>
-<p class="muted">آخر تحديث للأسعار من الشيت: {SHEET_UPDATED_DATE} — تُحدَّث كل ساعة.</p></div>
+<p class="muted">آخر تحديث للأسعار: {SHEET_UPDATED_DATE} — تُحدَّث كل ساعة.</p></div>
 <div><h3>روابط سريعة</h3><a href="/coupons/">الكوبونات</a><a href="/deals/">أفضل العروض</a><a href="/prices/">الأسعار اليومية</a><a href="/guides/">أدلة الشراء</a><a href="/news/">الأخبار</a><a href="/budget/">البحث بالميزانية</a><a href="/search/specs/">بحث بالمواصفات</a><a href="/compare/">قارن بين الهواتف</a><a href="/about/">من نحن</a><a href="/contact/">اتصل بنا</a></div>
 <div><h3>سياسات الموقع</h3><a href="/privacy/">سياسة الخصوصية</a><a href="/terms/">شروط الاستخدام</a><a href="/affiliate-disclosure/">إفصاح التسويق بالعمولة</a><a href="/cookies/">سياسة ملفات تعريف الارتباط</a></div>
 <div><h3>تواصل معنا</h3><a href="mailto:{EMAIL}">{EMAIL}</a></div>
@@ -2148,7 +2148,7 @@ def build_guide(g, guides=None):
         banner = ""
         status_label = "منشور"
     else:
-        banner = f"""<div class="draft-banner">{icon("alert")} مسودة — هذه الصفحة قيد المراجعة البشرية ولم تُنشر بعد لمحركات البحث. الأسعار والجداول مولّدة تلقائياً من بيانات الشيت بتاريخ {esc(g.get('date', TODAY))}.</div>
+        banner = f"""<div class="draft-banner">{icon("alert")} مسودة — هذه الصفحة قيد المراجعة البشرية ولم تُنشر بعد لمحركات البحث. الأسعار والجداول مولّدة تلقائياً بتاريخ {esc(g.get('date', TODAY))}.</div>
 """
         status_label = "مسودة"
     related_html = ""
@@ -2395,7 +2395,7 @@ def build_budget():
 </form>
 <div id="budget-results"></div>
 {sections}
-<p class="muted">هذه الأقسام مولّدة من الأسعار الحالية في الشيت (آخر تحديث: {SHEET_UPDATED_DATE}).</p>
+<p class="muted">هذه الأقسام مولّدة من الأسعار الحالية (آخر تحديث: {SHEET_UPDATED_DATE}).</p>
 <script>
 fetch('/data/products.json').then(function (r) {{ return r.json(); }}).then(function (d) {{ window.PRODUCTS = d; }});
 </script>"""
@@ -2510,7 +2510,7 @@ def build_budget_band(limit):
     intro = (f"<p>تبحث عن هاتف بسعر أقل من <strong>{fmt_price(limit)} جنيه</strong>؟ "
              f"هذه قائمة محدّثة بأفضل {len(pool)} هاتفاً في مصر ضمن ميزانيتك، "
              f"مرتّبة من الأحدث إصداراً، مع أرخص سعر لكل هاتف في جوميا وأمازون ونون. "
-             f"الأسعار محدّثة من الشيت (آخر تحديث: {SHEET_UPDATED_DATE}).</p>"
+             f"الأسعار محدّثة (آخر تحديث: {SHEET_UPDATED_DATE}).</p>"
              f"<p><a href=\"/budget/\">← البحث بميزانية مخصصة</a> • "
              f"<a href=\"/budget/under-10000/\">تحت 10,000</a> • "
              f"<a href=\"/budget/under-15000/\">تحت 15,000</a> • "
