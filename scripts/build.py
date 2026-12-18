@@ -2747,6 +2747,24 @@ def write_manifest():
 
 
 # -------------------------------------------------------------------- main
+def build_404_page():
+    """Custom 404 (audit 2026-12-18): nginx served its bare default page
+    for dead links. Branded, noindex, links back into the site; served
+    via error_page in nginx.conf, kept out of the sitemap."""
+    body = """<h1>الصفحة غير موجودة</h1>
+<p>الرابط اللي وصلت منه مش موجود أو اتنقل. جرّب تدور على الموبايل اللي عايزه من الصفحات دي:</p>
+<p><a class="btn" href="/">الرئيسية</a>
+<a class="btn" href="/deals/">أفضل العروض</a>
+<a class="btn" href="/search/specs/">البحث بالمواصفات</a>
+<a class="btn" href="/coupons/">كوبونات الخصم</a>
+<a class="btn" href="/prices/">أسعار الذهب والدولار اليوم</a></p>"""
+    return page_shell(
+        f"الصفحة غير موجودة — {SITE_NAME}",
+        "الصفحة اللي بتدور عليها مش موجودة على عروض أونلاين. "
+        "ارجع للرئيسية أو شوف أفضل عروض الهواتف وكوبونات الخصم.",
+        f"{BASE_URL}/404.html", body, noindex=True)
+
+
 def main():
     global SITE
     out = Path(sys.argv[sys.argv.index("--out") + 1]) if "--out" in sys.argv else SITE
@@ -2824,6 +2842,7 @@ def main():
     emit("prices/index.html", build_prices_index())
     emit("prices/gold/index.html", build_daily_price_page("gold"))
     emit("prices/usd/index.html", build_daily_price_page("usd"))
+    emit("404.html", build_404_page())
 
     # policy pages (already built — copy as-is)
     policy_map = {"privacy": "privacy", "terms": "terms",
@@ -2874,6 +2893,7 @@ def main():
                     and "/compare/" not in loc
                     and (white_friday_active()
                          or "/deals/white-friday/" not in loc)
+                    and "/404.html" not in loc
                     and not loc.rstrip("/").endswith("/search")}
     write_sitemap(sitemap_meta,
                   # Audit 2026-11-25: example posts stay out of both sitemaps.
