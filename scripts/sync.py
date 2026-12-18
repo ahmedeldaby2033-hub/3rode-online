@@ -49,6 +49,9 @@ def load_helper(name, path):
 
 SH = load_helper("sync_helpers", SCRIPTS / "sync-helpers.py")
 WM = load_helper("watermark", SCRIPTS / "apply-watermark.py")
+# Generic category definitions (ACs, appliances, TVs) — same single
+# source build.py uses: tab names + raw file names come from here.
+CATMOD = load_helper("categories", SCRIPTS / "categories.py")
 SETTINGS = json.loads((BASE / "settings.json").read_text(encoding="utf-8"))
 
 LOG = {"started_at": datetime.now(timezone.utc).isoformat(),
@@ -82,6 +85,14 @@ def refresh_from_sheet():
             # Apps Script export. Refreshing them here makes local syncs
             # match the VPS.
             "guides.json": "الأدلة", "news.json": "الأخبار"}
+    # Generic category tabs (تكييفات / أجهزة كبيرة / تلفزيونات /
+    # أجهزة صغيرة). A tab that does not exist yet in the Sheet must
+    # not break the refresh or overwrite a good export: category
+    # files are written only when the response carries real values.
+    category_files = set()
+    for cat in CATMOD.CATEGORIES:
+        tabs[cat["raw_file"]] = cat["tab"]
+        category_files.add(cat["raw_file"])
     if cli.exists() and sheet_id:
         for fname, tab in tabs.items():
             try:
@@ -96,6 +107,15 @@ def refresh_from_sheet():
                           "valueRenderOption": "FORMULA"})],
                     capture_output=True, text=True, timeout=60)
                 if out.returncode == 0 and out.stdout.strip():
+                    if fname in category_files:
+                        try:
+                            vals = json.loads(out.stdout).get("values")
+                        except ValueError:
+                            vals = None
+                        if not isinstance(vals, list) or len(vals) < 1:
+                            log("refresh-sheet",
+                                f"category tab {tab}: no values yet — skipped")
+                            continue
                     (RAW / fname).write_text(out.stdout, encoding="utf-8")
                     refreshed = True
             except Exception as e:  # noqa: BLE001 - sync must not die
@@ -509,19 +529,30 @@ def download_images(limit_per_run=20):
     import build as buildmod  # reuse the generator's model list
     status_file = DATA / "image-status.json"
     status = json.loads(status_file.read_text(encoding="utf-8")) if status_file.exists() else {}
-    done = 0
+    # Work list: (slug, upgraded_url, raw_url). Phones first, then
+    # generic-category products under their namespaced slug
+    # (<category>--<slug>) so images/status never collide with phones.
+    work = []
     for m in buildmod.MODELS:
+        work.append((m.slug, m.image_remote,
+                     buildmod.norm(buildmod.c(m.offers[0], "رابط صورة المنتج"))))
+    for cat in buildmod.ACTIVE_CATEGORIES:
+        for p in buildmod.CATEGORY_PRODUCTS[cat["slug"]]:
+            work.append((p.image_slug, p.image_remote,
+                         buildmod.norm(buildmod.cc(
+                             p.offers[0], p.colmap, CATMOD.H["image"]))))
+    done = 0
+    for slug, image_remote, raw in work:
         if done >= limit_per_run:
             break
-        target = SITE / "images" / "products" / f"{m.slug}.jpg"
+        target = SITE / "images" / "products" / f"{slug}.jpg"
         if target.exists():
             continue
-        st = status.get(m.slug, {})
+        st = status.get(slug, {})
         if st.get("local") is False and st.get("tried_at") == datetime.now().date().isoformat():
             continue  # already failed today; retry tomorrow
-        urls = [m.image_remote]
-        raw = buildmod.norm(buildmod.c(m.offers[0], "رابط صورة المنتج"))
-        if raw and raw != m.image_remote:
+        urls = [image_remote]
+        if raw and raw != image_remote:
             urls.append(raw)
         ok = False
         for url in urls:
@@ -532,7 +563,7 @@ def download_images(limit_per_run=20):
                 from PIL import Image
                 import io
                 im = Image.open(io.BytesIO(data))
-                orig = SITE / "images" / "originals" / f"{m.slug}.jpg"
+                orig = SITE / "images" / "originals" / f"{slug}.jpg"
                 orig.parent.mkdir(parents=True, exist_ok=True)
                 im.convert("RGB").save(orig, quality=92)
                 wm = WM.apply_to_product(im, "A")
@@ -544,19 +575,19 @@ def download_images(limit_per_run=20):
                     wm = wm.resize((max(1, int(w * sc)), max(1, int(h * sc))),
                                    Image.LANCZOS)
                 wm.save(target, quality=82, optimize=True)
-                status[m.slug] = {"local": True, "working_url": url,
+                status[slug] = {"local": True, "working_url": url,
                                   "note": "downloaded + watermarked A"}
-                LOG["image_downloads"].append(m.slug)
+                LOG["image_downloads"].append(slug)
                 ok = True
                 done += 1
                 break
             except Exception as e:  # noqa: BLE001
                 continue
         if not ok:
-            status[m.slug] = {"local": False, "working_url": urls[-1],
+            status[slug] = {"local": False, "working_url": urls[-1],
                               "tried_at": datetime.now().date().isoformat(),
                               "note": "both w_800 and original URLs failed (404?) — placeholder used"}
-            LOG["image_failures"].append(m.slug)
+            LOG["image_failures"].append(slug)
     status_file.write_text(json.dumps(status, ensure_ascii=False, indent=1),
                            encoding="utf-8")
     log("download-images", f"{done} new, {len(LOG['image_failures'])} failed")

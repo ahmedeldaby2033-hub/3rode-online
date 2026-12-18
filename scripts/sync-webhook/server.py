@@ -18,6 +18,14 @@ Flow:
   NOTE: direct HTTP fetching is blocked by Cloudflare (403) on Jumia, so
   only a real browser gets through — that's why this needs Playwright.
 
+  panel -> POST /harvest-category {token, url, page_from, page_to}
+  -> same Chromium opens each category listing page (Jumia/Noon only,
+     max 10 pages per call) and extracts every product card in ONE
+     page.evaluate DOM pass: name, price, old_price, url, image,
+     rating, rating_count — returned as JSON in ~/workspace/harvest/
+     ingest.py raw format. The panel downloads it; Sheet insertion is a
+     separate reviewed step (ingest pipeline), never done here.
+
 Env vars (set in Coolify):
   SYNC_TOKEN              shared secret the admin panel sends
   REPO_URL                git URL of the site repo (SSH form for push)
@@ -223,12 +231,11 @@ def fetch_price(url):
     return _PW_EXECUTOR.submit(_fetch_price_once, url).result()
 
 
-def _fetch_price_once(url):
-    """The actual fetch — always executes on the Playwright worker thread."""
-    global _PW_LAST_FETCH, _PW_BROWSER
-    gap = _PW_MIN_GAP - (time.time() - _PW_LAST_FETCH)
-    if gap > 0:
-        time.sleep(gap)
+def _open_context():
+    """New browser context, restarting the shared browser once if it died
+    (Chromium crash / driver gone) instead of failing every remaining
+    product/page of the run. Worker thread only."""
+    global _PW_BROWSER
     try:
         browser = _pw_browser()
     except ImportError as e:
@@ -236,12 +243,8 @@ def _fetch_price_once(url):
             "Playwright is not installed in the sync app image — "
             "redeploy the sync app after this update") from e
     try:
-        ctx = _new_context(browser)
+        return _new_context(browser)
     except Exception:
-        # The shared browser died (Chromium crash / driver gone): close it
-        # best-effort (avoid leaking a Chromium process per retry), drop
-        # it, and retry once with a fresh browser instead of failing every
-        # remaining product of the run.
         try:
             browser.close()
         except Exception:
@@ -251,8 +254,16 @@ def _fetch_price_once(url):
         except Exception:
             pass
         _PW_BROWSER = None
-        browser = _pw_browser()
-        ctx = _new_context(browser)
+        return _new_context(_pw_browser())
+
+
+def _fetch_price_once(url):
+    """The actual fetch — always executes on the Playwright worker thread."""
+    global _PW_LAST_FETCH
+    gap = _PW_MIN_GAP - (time.time() - _PW_LAST_FETCH)
+    if gap > 0:
+        time.sleep(gap)
+    ctx = _open_context()
     page = ctx.new_page()
     if _stealth_sync is not None:
         _stealth_sync(page)
@@ -300,6 +311,338 @@ def _load_and_extract(page, url):
     else:
         page.wait_for_timeout(3500)  # let the price render / challenges pass
     return page.evaluate(_EXTRACT_JS)
+
+
+# ------------------------------------------------------- category harvest
+# Bulk listing harvest for the 5000+ products program: one DOM pass per
+# category page returns every card (name/price/old_price/url/image/
+# rating/rating_count) in harvest/ingest.py raw format. Strict URL
+# allowlist — Jumia Arabic category pages and Noon Egypt category pages
+# only, never arbitrary URLs, max 10 pages per call so one request stays
+# a couple of minutes and the store never sees a burst.
+HARVEST_MAX_PAGES = 10
+HARVEST_TIMEOUT_MS = 30000
+_JUMIA_CATEGORY_RE = re.compile(r"^/ar/[a-z0-9][a-z0-9-]*/$")
+_NOON_CATEGORY_RE = re.compile(r"^/egypt-en/(?:[a-z0-9][a-z0-9-]*/)+$")
+
+# One evaluate() per listing page. Selectors are resilient chains:
+# known Jumia markup first (article.prd > a.core, .name, .prc, .old,
+# .rev with .stars width%), generic fallbacks after; Noon containers
+# ([data-qa="productContainer"]/.productContainer, a[href*="/p/"]) with
+# an anchor-only fallback if the container class changes again.
+_HARVEST_JS = r"""
+(store) => {
+  const txt = (el) => el ? (el.textContent || '').replace(/\s+/g, ' ').trim() : '';
+  const num = (s) => {
+    if (s === null || s === undefined) return null;
+    const t = String(s)
+      .replace(/[٠-٩]/g, (d) => '٠١٢٣٤٥٦٧٨٩'.indexOf(d))
+      .replace(/٬/g, ',').replace(/٫/g, '.')
+      .replace(/[\s\u00a0]/g, '');
+    const m = t.match(/[\d,]+(\.\d+)?/);
+    if (!m) return null;
+    const v = parseFloat(m[0].replace(/,/g, ''));
+    if (!(v >= 1 && v <= 5000000)) return null;
+    return Math.round(v * 100) / 100;
+  };
+  const pick = (root, sels) => {
+    for (const s of sels) {
+      try { const el = root.querySelector(s); if (el) return el; }
+      catch (e) {}
+    }
+    return null;
+  };
+  const srcsetBest = (ss) => {
+    if (!ss) return '';
+    let best = '', bestW = -1;
+    ss.split(',').forEach((part) => {
+      const bits = part.trim().split(/\s+/);
+      if (!bits[0]) return;
+      let w = 0;
+      if (bits[1]) {
+        const mw = bits[1].match(/^(\d+)w$/);
+        const mx = bits[1].match(/^([\d.]+)x$/);
+        if (mw) w = parseInt(mw[1], 10);
+        else if (mx) w = parseFloat(mx[1]) * 1000;
+      }
+      if (w >= bestW) { bestW = w; best = bits[0]; }
+    });
+    return best;
+  };
+  const imgUrl = (card) => {
+    const img = card.querySelector('img');
+    if (!img) return '';
+    const cands = [
+      srcsetBest(img.getAttribute('data-srcset')),
+      srcsetBest(img.getAttribute('srcset')),
+      img.getAttribute('data-src') || '',
+      img.currentSrc || '',
+      img.getAttribute('src') || ''
+    ];
+    for (const c of cands) {
+      if (c && !c.startsWith('data:') &&
+          !/placeholder|blank\.|spacer/i.test(c)) return c;
+    }
+    return '';
+  };
+  const ratingOf = (card) => {
+    const rev = pick(card, ['.rev', '[data-qa*="rating"]',
+      '[class*="rating"]', '[class*="stars"]']);
+    if (!rev) return { rating: null, rating_count: null };
+    const t = txt(rev);
+    let count = null;
+    const mc = t.match(/\(([\d,]+)\)/);
+    if (mc) count = parseInt(mc[1].replace(/,/g, ''), 10);
+    let rating = null;
+    const mr = t.replace(/\([\d,]+\)/, '').match(/([0-5](?:\.\d)?)\b/);
+    if (mr) rating = parseFloat(mr[1]);
+    if (rating === null) {  // Jumia .stars inner bar width% -> /20
+      const bar = rev.querySelector('[style*="width"]') ||
+        ((rev.getAttribute('style') || '').includes('width') ? rev : null);
+      const mw = bar ? (bar.getAttribute('style') || '').match(/width\s*:\s*([\d.]+)%/) : null;
+      if (mw) rating = Math.round(parseFloat(mw[1]) / 20 * 10) / 10;
+    }
+    if (rating !== null && (rating < 0 || rating > 5)) rating = null;
+    return { rating, rating_count: count };
+  };
+
+  let cards = [];
+  if (store === 'jumia') {
+    cards = Array.from(document.querySelectorAll(
+      'article.prd, .c-prd, [data-testid="product-card"], .prd'));
+  } else {
+    cards = Array.from(document.querySelectorAll(
+      '[data-qa="productContainer"], .productContainer, ' +
+      'div[class*="productContainer"]'));
+    if (!cards.length) {
+      cards = Array.from(document.querySelectorAll('a[href*="/p/"]'))
+        .map((a) => a.closest('div') || a);
+    }
+  }
+
+  const out = [];
+  const seen = new Set();
+  for (const card of cards) {
+    const a = card.tagName === 'A' ? card : pick(card, store === 'jumia'
+      ? ['a.core', 'a[href$=".html"]', 'a[href]']
+      : ['a[href*="/p/"]', 'a[href]']);
+    if (!a || !a.href) continue;
+    const url = a.href.split('#')[0].split('?')[0];
+    if (store === 'jumia' && !/-\d+\.html$/.test(url)) continue;
+    if (store === 'noon' && url.indexOf('/p/') === -1) continue;
+    if (seen.has(url)) continue;
+    seen.add(url);
+
+    const nameEl = pick(card, ['.name', '[data-qa="product-name"]',
+      'h3', 'h2', '[class*="name"]', '[class*="title"]']);
+    let name = txt(nameEl);
+    const nameTitle = nameEl ? (nameEl.getAttribute('title') || '').trim() : '';
+    if (nameTitle.length > name.length) name = nameTitle;
+    if (!name) name = (a.getAttribute('title') || '').trim();
+    if (!name) {
+      const img = card.querySelector('img');
+      if (img) name = (img.getAttribute('alt') || '').trim();
+    }
+    if (!name) continue;
+
+    const priceEl = pick(card, store === 'jumia'
+      ? ['.prc', '[data-testid="price"]', '[class*="price"]:not([class*="old"])']
+      : ['[data-qa="product-price"]', 'strong.amount', '.amount',
+         '[class*="price"] strong', '[class*="price"]']);
+    let price = priceEl ? num(txt(priceEl)) : null;
+    const oldEl = pick(card, ['.old', '[class*="oldPrice"]',
+      '[class*="old-price"]', 's', 'del']);
+    let oldPrice = oldEl ? num(txt(oldEl)) : null;
+    if (price === null) {  // last resort: "X جنيه" amounts in card text
+      const amounts = [];
+      const re = /([\d,]+(?:\.\d+)?)\s*(?:جنيه|EGP)/g;
+      let mm;
+      const body = txt(card);
+      while ((mm = re.exec(body)) !== null && amounts.length < 3) {
+        const v = num(mm[1]);
+        if (v !== null) amounts.push(v);
+      }
+      if (amounts.length) price = amounts[0];
+      if (oldPrice === null && amounts.length > 1) oldPrice = amounts[1];
+    }
+    if (oldPrice !== null && price !== null && oldPrice <= price) {
+      oldPrice = null;
+    }
+    const r = ratingOf(card);
+    out.push({
+      name: name.slice(0, 300),
+      price: price,
+      old_price: oldPrice,
+      url: url,
+      image: imgUrl(card),
+      rating: r.rating,
+      rating_count: r.rating_count
+    });
+  }
+  return out;
+}
+"""
+
+_SCROLL_JS = r"""
+async () => {
+  const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+  let last = 0;
+  for (let i = 0; i < 8; i++) {
+    window.scrollTo(0, document.body.scrollHeight);
+    await sleep(450);
+    const h = document.body.scrollHeight;
+    if (h === last) break;
+    last = h;
+  }
+  window.scrollTo(0, 0);
+}
+"""
+
+
+def validate_harvest_url(url):
+    """Return (store, normalized_url) or raise ValueError.
+
+    Strict allowlist: https Jumia Arabic category pages
+    (https://www.jumia.com.eg/ar/<category>/) and Noon Egypt category
+    pages (https://www.noon.com/egypt-en/.../). No query string, no
+    fragment, no credentials/port, no product pages."""
+    from urllib.parse import urlparse
+    u = urlparse(str(url or "").strip())
+    if u.scheme != "https" or u.username or u.password or u.port:
+        raise ValueError("unsupported category url")
+    if u.query or u.fragment:
+        raise ValueError("category url must not carry a query string")
+    if u.netloc == "www.jumia.com.eg" and _JUMIA_CATEGORY_RE.match(u.path):
+        return "jumia", "https://www.jumia.com.eg" + u.path
+    if u.netloc == "www.noon.com" and _NOON_CATEGORY_RE.match(u.path):
+        return "noon", "https://www.noon.com" + u.path
+    raise ValueError("unsupported category url")
+
+
+def _harvest_page_url(base_url, store, page):
+    if store == "jumia":
+        return base_url + "?page=" + str(page) + "#catalog-listing"
+    return base_url + "?page=" + str(page)
+
+
+def _normalize_cards(raw_cards, page):
+    cards = []
+    for c in raw_cards or []:
+        if not isinstance(c, dict) or not c.get("name") or not c.get("url"):
+            continue
+        price = c.get("price")
+        old_price = c.get("old_price")
+        cards.append({
+            "name": str(c["name"])[:300],
+            "price": price if isinstance(price, (int, float)) else None,
+            "old_price": (old_price
+                          if isinstance(old_price, (int, float)) else None),
+            "url": str(c["url"]),
+            "image": str(c.get("image") or ""),
+            "rating": (c.get("rating")
+                       if isinstance(c.get("rating"), (int, float))
+                       else None),
+            "rating_count": (c.get("rating_count")
+                             if isinstance(c.get("rating_count"), int)
+                             else None),
+            "page": page,
+        })
+        if len(cards) >= 200:  # a listing page never holds more
+            break
+    return cards
+
+
+def _harvest_one_page(ctx, base_url, store, page):
+    """Harvest one listing page; never raises — a blocked/failed page
+    comes back as {page, count: 0, cards: [], error} so the rest of the
+    batch still returns."""
+    url = _harvest_page_url(base_url, store, page)
+    pg = None
+    try:
+        pg = ctx.new_page()
+        if _stealth_sync is not None:
+            _stealth_sync(pg)
+        resp = pg.goto(url, wait_until="domcontentloaded",
+                       timeout=HARVEST_TIMEOUT_MS)
+        status = resp.status if resp is not None else 0
+        if status >= 400:
+            # Same challenge dance as _load_and_extract: wait for the
+            # bot-check to resolve, try extraction, reload once.
+            pg.wait_for_timeout(8000)
+            cards = _normalize_cards(pg.evaluate(_HARVEST_JS, store), page)
+            if cards:
+                return {"page": page, "count": len(cards), "cards": cards}
+            resp = pg.goto(url, wait_until="domcontentloaded",
+                           timeout=HARVEST_TIMEOUT_MS)
+            status = resp.status if resp is not None else 0
+            if status >= 400:
+                title = ""
+                try:
+                    title = (pg.title() or "").strip()[:60]
+                except Exception:
+                    pass
+                return {"page": page, "count": 0, "cards": [],
+                        "error": "HTTP " + str(status)
+                        + ((" (" + title + ")") if title else "")}
+        pg.wait_for_timeout(2500)  # let cards render
+        try:
+            pg.evaluate(_SCROLL_JS)  # lazy-load images/cards below fold
+        except Exception:
+            pass
+        pg.wait_for_timeout(800)
+        cards = _normalize_cards(pg.evaluate(_HARVEST_JS, store), page)
+        if not cards:
+            title = ""
+            try:
+                title = (pg.title() or "").strip()[:60]
+            except Exception:
+                pass
+            return {"page": page, "count": 0, "cards": [],
+                    "error": "no product cards found (blocked or layout "
+                    "changed)" + ((" (" + title + ")") if title else "")}
+        return {"page": page, "count": len(cards), "cards": cards}
+    except Exception as e:  # noqa: BLE001 - per-page error, batch survives
+        return {"page": page, "count": 0, "cards": [],
+                "error": str(e)[:300]}
+    finally:
+        if pg is not None:
+            try:
+                pg.close()
+            except Exception:
+                pass
+
+
+def _harvest_category_once(base_url, store, page_from, page_to):
+    """Worker-thread body: one context for the whole batch, small gap
+    between pages so the store never sees a burst."""
+    global _PW_LAST_FETCH
+    gap = _PW_MIN_GAP - (time.time() - _PW_LAST_FETCH)
+    if gap > 0:
+        time.sleep(gap)
+    ctx = _open_context()
+    pages = []
+    try:
+        for page in range(page_from, page_to + 1):
+            if pages:
+                time.sleep(_PW_MIN_GAP)
+            pages.append(_harvest_one_page(ctx, base_url, store, page))
+            _PW_LAST_FETCH = time.time()
+    finally:
+        try:
+            ctx.close()
+        except Exception:
+            pass
+    return {"ok": True, "url": base_url, "store": store,
+            "pages": pages,
+            "total_cards": sum(p["count"] for p in pages)}
+
+
+def harvest_category(base_url, store, page_from, page_to):
+    """Submit to the dedicated Playwright thread and wait (10 pages of
+    slow pages can take minutes; the panel shows a waiting status)."""
+    return _PW_EXECUTOR.submit(
+        _harvest_category_once, base_url, store,
+        page_from, page_to).result(timeout=900)
 
 
 def log(job, step):
@@ -700,6 +1043,42 @@ class Handler(BaseHTTPRequestHandler):
             except Exception as e:  # noqa: BLE001 - report to the panel
                 return self._json(200, {"ok": False, "error": str(e)})
             return self._json(200, {"ok": True, **data})
+        if self.path == "/harvest-category":
+            payload = self._read_json()
+            token = str(payload.get("token") or "")
+            if not SYNC_TOKEN or not hmac.compare_digest(
+                    token, SYNC_TOKEN):
+                return self._json(401, {"ok": False, "error": "unauthorized"})
+            try:
+                store, base_url = validate_harvest_url(payload.get("url"))
+                page_from = int(payload.get("page_from") or 1)
+                page_to = int(payload.get("page_to") or page_from)
+            except (ValueError, TypeError) as e:
+                return self._json(400, {"ok": False, "error": str(e)})
+            if page_from < 1 or page_to < page_from:
+                return self._json(400, {"ok": False,
+                                        "error": "invalid page range"})
+            if page_to - page_from + 1 > HARVEST_MAX_PAGES:
+                return self._json(400, {
+                    "ok": False,
+                    "error": "max " + str(HARVEST_MAX_PAGES)
+                    + " pages per harvest call"})
+            # Shared with /sync and /publish-prices: a harvest must never
+            # run while a sync/publish job is building/pushing (and vice
+            # versa — those jobs queue behind the harvest).
+            if not JOB_LOCK.acquire(timeout=5):
+                return self._json(409, {
+                    "ok": False,
+                    "error": "busy: a sync/publish job is running — "
+                    "retry when it finishes"})
+            try:
+                result = harvest_category(base_url, store,
+                                          page_from, page_to)
+            except Exception as e:  # noqa: BLE001 - report to the panel
+                return self._json(200, {"ok": False, "error": str(e)})
+            finally:
+                JOB_LOCK.release()
+            return self._json(200, result)
         if self.path == "/publish-prices":
             payload = self._read_json()
             token = str(payload.get("token") or "")

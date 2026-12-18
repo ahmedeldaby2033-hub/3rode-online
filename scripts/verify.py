@@ -137,6 +137,54 @@ def main():
                 check(False, f"{slug}: JSON-LD invalid: {e}")
     print(f"  Amazon tag present on {n_amazon_tagged}/{len(prod_pages)} product pages")
 
+    # 2c. generic category pages (ACs / appliances / TVs) — same buy
+    # button + JSON-LD contract as phone product pages. Inactive
+    # categories have no directory and are skipped.
+    import importlib.util as _ilu
+    _spec = _ilu.spec_from_file_location(
+        "categories", BASE / "scripts" / "categories.py")
+    _cats = _ilu.module_from_spec(_spec)
+    _spec.loader.exec_module(_cats)
+    for cat in _cats.CATEGORIES:
+        cat_dir = SITE / cat["slug"]
+        if not cat_dir.exists():
+            continue
+        cat_pages = sorted(p for p in cat_dir.glob("*/index.html")
+                           if p.parent.name != "brand")
+        print(f"category {cat['slug']}: {len(cat_pages)} product page(s)")
+        check((cat_dir / "index.html").exists(),
+              f"{cat['slug']}: category index missing")
+        for f in cat_pages:
+            t = f.read_text(encoding="utf-8")
+            slug = f"{cat['slug']}/{f.parent.name}"
+            check('rel="sponsored noopener" target="_blank"' in t,
+                  f"{slug}: buy buttons missing rel=sponsored")
+            check(t.count('data-event="buy-click"') >= 3,
+                  f"{slug}: fewer than 3 buy buttons")
+            check("jumia.com.eg" in t, f"{slug}: no Jumia link")
+            check("آخر تحديث للسعر" in t, f"{slug}: no last-update date")
+            check("صفحة المنتج في " in t, f"{slug}: no source link")
+            ld = re.findall(
+                r'<script type="application/ld\+json">\s*(\[.*?\]|\{.*?\})\s*</script>',
+                t, re.S)
+            check(len(ld) >= 1, f"{slug}: no JSON-LD")
+            if ld:
+                try:
+                    parsed = json.loads(ld[0])
+                    prod = parsed[0] if isinstance(parsed, list) else parsed
+                    low = prod["offers"]["lowPrice"]
+                    vis = re.search(
+                        r'<span class="price" style="font-size:2rem">([\d,]+) جنيه</span>', t)
+                    check(bool(vis), f"{slug}: visible cheapest price not found")
+                    if vis:
+                        check(float(vis.group(1).replace(",", "")) == float(low),
+                              f"{slug}: JSON-LD lowPrice {low} != visible {vis.group(1)}")
+                except (KeyError, ValueError, json.JSONDecodeError) as e:
+                    check(False, f"{slug}: JSON-LD invalid: {e}")
+        sm_text = (SITE / "sitemap.xml").read_text(encoding="utf-8")
+        check(f"/{cat['slug']}/</loc>" in sm_text,
+              f"{cat['slug']}: category index missing from sitemap")
+
     # 2b. affiliate-link alignment (AU must be the same product as E)
     from urllib.parse import urlparse as _up
     raw = BASE / "data" / "raw" / "sheet1.json"

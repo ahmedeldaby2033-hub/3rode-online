@@ -142,7 +142,7 @@
     });
     visible.forEach(function (c) { grid.appendChild(c); });
     var n = $('#results-count');
-    if (n) n.textContent = 'عرض ' + visible.length + ' هاتفاً';
+    if (n) n.textContent = 'عرض ' + visible.length + ' ' + (n.dataset.unit || 'هاتفاً');
   }
   ['filter-q', 'filter-brand', 'filter-ram', 'filter-storage', 'filter-maxprice',
    'filter-5g', 'filter-instock', 'filter-favonly', 'sort-by'].forEach(function (id) {

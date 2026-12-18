@@ -20,6 +20,9 @@
  *   الإعدادات (Settings) · الكوبونات (Coupons) · سجل المزامنة (SyncLog)
  *   النقرات (Clicks) · البلاغات (Reports) · الطلبات (Requests)
  *   الأدلة (Guides) · الأخبار (News)
+ *   تكييفات · أجهزة كبيرة · تلفزيونات · أجهزة صغيرة (generic
+ *   categories, docs/categories.md — created manually, exported
+ *   only when present and non-empty)
  */
 
 var ADMIN_EMAIL = '3rdeonline@gmail.com';
@@ -690,8 +693,23 @@ function doGet(e) {
     if (action === 'export') {  // used by scripts/sync.py (no token needed: read-only data)
       setupTabs();
       var tabs = {};
-      ['الورقة1', 'ملخص', 'سجل الأسعار', 'المكرر فقط', 'الكوبونات', 'الأدلة', 'الأخبار', 'إعادة التوجيه'].forEach(function (name) {
-        tabs[name] = ss().getSheetByName(name).getDataRange().getValues();
+      // Generic category tabs (docs/categories.md): a tab that does not
+      // exist yet — or exists but is completely empty — is skipped
+      // instead of throwing / exporting a blank grid, so the export
+      // keeps working before activation and sync.py never overwrites
+      // a good data/raw/<tab name> file with emptiness. A header-only
+      // category tab IS exported (build.py then deactivates the
+      // category), matching the local CLI path in sync.py.
+      var categoryTabs = ['تكييفات', 'أجهزة كبيرة', 'تلفزيونات', 'أجهزة صغيرة'];
+      ['الورقة1', 'ملخص', 'سجل الأسعار', 'المكرر فقط', 'الكوبونات', 'الأدلة', 'الأخبار', 'إعادة التوجيه',
+       'تكييفات', 'أجهزة كبيرة', 'تلفزيونات', 'أجهزة صغيرة'].forEach(function (name) {
+        var sh = ss().getSheetByName(name);
+        if (!sh) return;
+        var values = sh.getDataRange().getValues();
+        if (categoryTabs.indexOf(name) >= 0 && !values.some(function (row) {
+          return row.some(function (cell) { return String(cell).trim() !== ''; });
+        })) return;
+        tabs[name] = values;
       });
       return jsonOut({ ok: true, tabs: tabs, settings: getSettings() });
     }

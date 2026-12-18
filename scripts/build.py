@@ -52,6 +52,23 @@ price_change = _mod.price_change
 should_log_price = _mod.should_log_price
 upgrade_image_url = _mod.upgrade_image_url
 
+# Generic category engine config (air-conditioning, large-appliances,
+# televisions, small-appliances): ONE definition shared with sync.py.
+_cspec = importlib.util.spec_from_file_location(
+    "categories", Path(__file__).resolve().parent / "categories.py")
+_cmod = importlib.util.module_from_spec(_cspec)
+_cspec.loader.exec_module(_cmod)
+CATEGORIES = _cmod.CATEGORIES
+CAT_H = _cmod.H
+category_headers = _cmod.category_headers
+# Filled by the category engine section below once data is loaded;
+# empty while no category has products, so header/footer/homepage
+# stay byte-identical to the phones-only site.
+CAT_NAV_HTML = ""
+CAT_FOOTER_LINKS = ""
+ACTIVE_CATEGORIES = []
+USE_SAMPLE_DATA = "--samples" in sys.argv
+
 BASE = Path(__file__).resolve().parent.parent
 DATA = BASE / "data"
 RAW = DATA / "raw"
@@ -737,7 +754,7 @@ def header_html():
 <a class="brand" href="/"><img src="/assets/logo.png" alt="{esc(SITE_NAME)} {DOMAIN}" width="162" height="56"></a>
 <button id="nav-toggle" class="nav-toggle" type="button" aria-expanded="false" aria-controls="main-nav">{icon("menu")} القائمة</button>
 <nav class="main-nav" id="main-nav">
-<a href="/">الرئيسية</a><a href="/deals/">أفضل العروض</a><a href="/prices/">الأسعار اليومية</a><a href="/coupons/">الكوبونات</a><a href="/guides/">أدلة الشراء</a><a href="/news/">الأخبار</a><a href="/brands/">الماركات</a><a href="/about/">من نحن</a>
+<a href="/">الرئيسية</a><a href="/deals/">أفضل العروض</a><a href="/prices/">الأسعار اليومية</a><a href="/coupons/">الكوبونات</a><a href="/guides/">أدلة الشراء</a><a href="/news/">الأخبار</a><a href="/brands/">الماركات</a>{CAT_NAV_HTML}<a href="/about/">من نحن</a>
 </nav>
 <button id="theme-toggle" class="theme-toggle icon-only" type="button" aria-label="التبديل إلى الوضع النهاري">{icon("sun")}</button>
 <button id="pwa-install" class="theme-toggle" type="button" style="display:none">{icon("download")} ثبّت التطبيق</button>
@@ -749,7 +766,7 @@ def footer_html():
 <div class="cols">
 <div><h3>{esc(SITE_NAME)}</h3><p>مقارنة أسعار الهواتف في مصر.</p>
 <p class="muted">آخر تحديث للأسعار: {SHEET_UPDATED_DATE} — تُحدَّث كل ساعة.</p></div>
-<div><h3>روابط سريعة</h3><a href="/coupons/">الكوبونات</a><a href="/deals/">أفضل العروض</a><a href="/prices/">الأسعار اليومية</a><a href="/guides/">أدلة الشراء</a><a href="/news/">الأخبار</a><a href="/budget/">البحث بالميزانية</a><a href="/search/specs/">بحث بالمواصفات</a><a href="/compare/">قارن بين الهواتف</a><a href="/about/">من نحن</a><a href="/contact/">اتصل بنا</a></div>
+<div><h3>روابط سريعة</h3><a href="/coupons/">الكوبونات</a><a href="/deals/">أفضل العروض</a><a href="/prices/">الأسعار اليومية</a><a href="/guides/">أدلة الشراء</a><a href="/news/">الأخبار</a>{CAT_FOOTER_LINKS}<a href="/budget/">البحث بالميزانية</a><a href="/search/specs/">بحث بالمواصفات</a><a href="/compare/">قارن بين الهواتف</a><a href="/about/">من نحن</a><a href="/contact/">اتصل بنا</a></div>
 <div><h3>سياسات الموقع</h3><a href="/privacy/">سياسة الخصوصية</a><a href="/terms/">شروط الاستخدام</a><a href="/affiliate-disclosure/">إفصاح التسويق بالعمولة</a><a href="/cookies/">سياسة ملفات تعريف الارتباط</a></div>
 <div><h3>تواصل معنا</h3><a href="mailto:{EMAIL}">{EMAIL}</a></div>
 </div>
@@ -760,7 +777,7 @@ def footer_html():
 <button id="to-top" type="button" aria-label="العودة للأعلى">↑</button>
 <div class="toast" id="toast" role="status"></div>
 <script>window.SITE_CONFIG = {json.dumps({"adminApiUrl": ADMIN_API_URL, "onesignalAppId": ONESIGNAL_APP_ID, "contactEmail": EMAIL}, ensure_ascii=False)};</script>
-<script src="/assets/app.js?v=6" defer></script>"""
+<script src="/assets/app.js?v=7" defer></script>"""
 
 
 def page_shell(title, desc, canonical, body, noindex=False, json_ld=None,
@@ -833,6 +850,576 @@ def card_html(m):
 <div class="brand-line">{rating} • أرخص سعر في {esc(cheapest_store)}</div>
 <div class="actions"><a class="btn-mini btn-prices" href="/mobiles/{m.slug}/">عرض الأسعار</a><button class="btn-mini btn-compare" type="button" data-compare="{m.slug}">قارن</button><button class="btn-mini btn-fav" type="button" data-fav="{m.slug}">♡ مفضلة</button></div>
 </div></article>"""
+
+
+# ------------------------------------------------------- category engine
+# Generic non-phone categories (scripts/categories.py): ACs, large/small
+# appliances, TVs. Data mirrors the phone flow: Sheet tab -> sync.py ->
+# data/raw/<slug>.json (CLI path) or data/raw/<tab name> (Apps Script
+# export path, which files exports by tab name — same dual naming as
+# guides/news). A category with no data file / zero priced products is
+# simply inactive: no pages, no nav links, build unaffected. That is
+# the live state until the Sheet tabs are created and filled.
+# Local test data: data/sample-<slug>.json is read ONLY with --samples
+# and only when no real raw file exists — never on the live sync.
+def cc(row, colmap, header):
+    i = colmap.get(header)
+    if i is None or i >= len(row):
+        return ""
+    return row[i]
+
+
+def cat_offer_discount(row, colmap):
+    cur = num(cc(row, colmap, CAT_H["price"]))
+    old = num(cc(row, colmap, CAT_H["old_price"]))
+    if cur and old and old > cur:
+        return round((old - cur) / old * 100, 1)
+    v = num(cc(row, colmap, CAT_H["discount"]), 0) or 0
+    return abs(v) if v < 0 else 0.0
+
+
+class CatProduct:
+    """One grouped product in a generic category: offers sharing
+    (brand, model, variant), cheapest first — the Model analogue."""
+
+    def __init__(self, cat, key, offers, colmap):
+        self.cat = cat
+        self.brand, self.model, self.variant = key
+        self.colmap = colmap
+        self.offers = sorted(offers, key=lambda r: num(
+            cc(r, colmap, CAT_H["price"])) or 0)
+        cheapest = self.offers[0]
+        self.cheapest_price = num(cc(cheapest, colmap, CAT_H["price"]))
+        self.old_price = num(cc(cheapest, colmap, CAT_H["old_price"]))
+        self.discount = cat_offer_discount(cheapest, colmap)
+        self.rating = num(cc(cheapest, colmap, CAT_H["rating"]))
+        self.rating_count = int(num(cc(cheapest, colmap,
+                                       CAT_H["rating_count"]), 0) or 0)
+        self.name_en = norm(cc(cheapest, colmap, CAT_H["name"])) or (
+            f"{self.brand} {self.model} {self.variant}".strip())
+        self.name_ar = norm(cc(cheapest, colmap, CAT_H["name_ar"])) or self.name_en
+        self.image_remote = upgrade_image_url(
+            norm(cc(cheapest, colmap, CAT_H["image"])))
+        self.in_stock = any(availability_in_stock(
+            cc(r, colmap, CAT_H["availability"])) for r in self.offers)
+        self.last_update = max(
+            (parse_sheet_date(cc(r, colmap, CAT_H["last_update"]))
+             for r in self.offers), default=TODAY)
+        self.year = max(
+            (int(num(cc(r, colmap, CAT_H["year"]), 0) or 0)
+             for r in self.offers), default=0)
+        self.slug = None
+        # Namespaced slug for images / favourites / click tracking, so a
+        # category product can never collide with a phone model slug.
+        self.image_slug = None
+
+    @property
+    def display(self):
+        return f"{self.brand} {self.model}"
+
+    @property
+    def url_path(self):
+        return f"/{self.cat['slug']}/{self.slug}/"
+
+
+_VARIANT_SLUG_WORDS = {
+    "حصان": "hp", "بوصة": "inch", "بارد": "cool", "ساخن": "heat",
+    "وبارد": "cool", "وساخن": "heat",
+    "فقط": "only", "قدم": "ft", "لتر": "l", "كيلو": "kg",
+    "انفرتر": "inverter", "سمارت": "smart", "باب": "door",
+    "أبواب": "doors", "شعلة": "burners", "عيون": "burners",
+}
+
+
+def variant_slug(variant):
+    """Slug part for an Arabic variant («1.5 حصان بارد فقط» ->
+    «1-5-hp-cool-only»); unmapped Arabic words drop out, numbers and
+    Latin tokens survive via slugify()."""
+    parts = []
+    for tok in re.split(r"[\s/،,]+", norm(variant)):
+        if not tok:
+            continue
+        parts.append(_VARIANT_SLUG_WORDS.get(tok, tok))
+    return slugify("-".join(parts)) if parts else ""
+
+
+def load_category_products(cat):
+    src = None
+    for cand in (RAW / cat["raw_file"], RAW / cat["tab"]):
+        if cand.exists():
+            src = cand
+            break
+    if src is None and USE_SAMPLE_DATA:
+        cand = DATA / f"sample-{cat['slug']}.json"
+        if cand.exists():
+            src = cand
+    if src is None:
+        return []
+    try:
+        values = load_json(src).get("values", [])
+    except Exception:  # noqa: BLE001 - a bad export must not kill the build
+        return []
+    if not isinstance(values, list) or len(values) < 2:
+        return []
+    header = [norm(h) for h in values[0]]
+    colmap = {name: i for i, name in enumerate(header)}
+    if CAT_H["brand"] not in colmap or CAT_H["price"] not in colmap:
+        return []
+    groups = defaultdict(list)
+    for r in values[1:]:
+        if not any(norm(x) for x in r):
+            continue
+        key = (canonical_brand(cc(r, colmap, CAT_H["brand"])),
+               norm(cc(r, colmap, CAT_H["model"])),
+               norm(cc(r, colmap, CAT_H["variant"])))
+        if not key[0] or not key[1]:
+            continue
+        if not num(cc(r, colmap, CAT_H["price"])):
+            continue  # an offer without a price cannot be published
+        groups[key].append(r)
+    products = [CatProduct(cat, k, v, colmap) for k, v in groups.items()]
+    seen = Counter()
+    for p in sorted(products, key=lambda x: (x.brand, x.model, x.variant)):
+        base = slugify(f"{p.brand}-{p.model}")
+        vs = variant_slug(p.variant)
+        if vs and vs != "item":
+            base = f"{base}-{vs}"
+        seen[base] += 1
+        p.slug = base if seen[base] == 1 else f"{base}-{seen[base]}"
+        p.image_slug = f"{cat['slug']}--{p.slug}"
+    return sorted(products, key=lambda p: p.cheapest_price)
+
+
+CATEGORY_PRODUCTS = {cat["slug"]: load_category_products(cat)
+                     for cat in CATEGORIES}
+ACTIVE_CATEGORIES = [cat for cat in CATEGORIES
+                     if CATEGORY_PRODUCTS[cat["slug"]]]
+CAT_BRAND_SLUGS = {}
+for _cat in ACTIVE_CATEGORIES:
+    _brands = sorted({p.brand for p in CATEGORY_PRODUCTS[_cat["slug"]]},
+                     key=lambda b: b.lower())
+    _seen = Counter()
+    _map = {}
+    for _b in _brands:
+        _base = slugify(_b)
+        _seen[_base] += 1
+        _map[_b] = _base if _seen[_base] == 1 else f"{_base}-{_seen[_base]}"
+    CAT_BRAND_SLUGS[_cat["slug"]] = _map
+CAT_NAV_HTML = "".join(
+    f'<a href="/{cat["slug"]}/">{esc(cat["name_ar"])}</a>'
+    for cat in ACTIVE_CATEGORIES)
+CAT_FOOTER_LINKS = CAT_NAV_HTML
+# loc -> (image_slug, title) for the image sitemap, filled by main()
+CAT_SITEMAP_IMAGES = {}
+
+
+def cat_resolve_image(p):
+    """(local_path_or_None, remote_url, is_placeholder) — mirrors
+    resolve_model_image() with the namespaced category slug."""
+    f = SITE / "images" / "products" / f"{p.image_slug}.jpg"
+    if f.exists():
+        return f"/images/products/{p.image_slug}.jpg", None, False
+    st = IMAGE_STATUS.get(p.image_slug)
+    if st and not st.get("local"):
+        if p.image_slug not in DEAD_IMAGES:
+            DEAD_IMAGES.append(p.image_slug)
+        return None, "/images/placeholder.jpg?v=2", True
+    return None, p.image_remote, False
+
+
+def cat_abs_image(p):
+    local, remote, _ph = cat_resolve_image(p)
+    if local:
+        return BASE_URL + local
+    if remote and remote.startswith("/"):
+        return BASE_URL + remote
+    return remote or (BASE_URL + "/images/placeholder.jpg?v=2")
+
+
+def cat_offer_buy_url(p, row):
+    """Buy link for ONE category offer row — mirrors offer_buy_url():
+    Jumia rows keep the affiliate deep link, Amazon carries the tag,
+    Noon links direct. Returns (href, store_key)."""
+    store = norm(cc(row, p.colmap, CAT_H["store"])).strip().lower()
+    url = norm(cc(row, p.colmap, CAT_H["url"]))
+    aff = norm(cc(row, p.colmap, CAT_H["affiliate"]))
+    if store in ("جوميا", "jumia"):
+        return jumia_url(url, aff), "jumia"
+    if store in ("أمازون", "امازون", "amazon"):
+        href = url or amazon_url(p.display, p.image_slug)
+        if href and AMAZON_TAG and "tag=" not in href:
+            href += ("&" if "?" in href else "?") + "tag=" + AMAZON_TAG
+        return href, "amazon"
+    if store in ("نون", "noon"):
+        return url or noon_url(p.display), "noon"
+    return url, ""
+
+
+def cat_jumia_href(p):
+    for r in p.offers:
+        if norm(cc(r, p.colmap, CAT_H["store"])).strip().lower() in (
+                "جوميا", "jumia"):
+            return jumia_url(norm(cc(r, p.colmap, CAT_H["url"])),
+                             norm(cc(r, p.colmap, CAT_H["affiliate"])))
+    return jumia_search_url(p.display)
+
+
+def cat_card_html(p):
+    _local, _remote, _ph = cat_resolve_image(p)
+    img = _local or _remote or "/images/placeholder.jpg?v=2"
+    disc = (f'<span class="disc-badge">خصم {int(p.discount)}%</span>'
+            if p.discount >= 5 else "")
+    old = (f'<span class="old-price">{fmt_price(p.old_price)} جنيه</span>'
+           if p.old_price and p.old_price > p.cheapest_price else "")
+    rating = (f'<span class="rating">★ {p.rating} ({p.rating_count} تقييمات)</span>'
+              if p.rating else "")
+    variant = f" • {esc(p.variant)}" if p.variant else ""
+    search_text = f"{p.name_en} {p.name_ar} {p.brand} {p.model} {p.variant}".lower()
+    cheapest_store = store_display_name(
+        norm(cc(p.offers[0], p.colmap, CAT_H["store"]))) if p.offers else "جوميا"
+    return f"""<article class="pcard" data-slug="{p.image_slug}" data-brand="{esc(p.brand)}" data-price="{p.cheapest_price:g}" data-discount="{p.discount}" data-rating="{p.rating or 0}" data-ram="" data-storage="" data-g5="0" data-instock="{1 if p.in_stock else 0}" data-updated="{p.last_update}" data-year="{p.year}" data-search="{esc(search_text)}">
+<a href="{p.url_path}"><img src="{esc(img)}" alt="{esc(p.cat['singular_ar'])} {esc(p.name_ar)}" loading="lazy" decoding="async" width="500" height="500"></a>
+<div class="pcard-body">
+<h3><a href="{p.url_path}">{esc(p.name_ar)}</a></h3>
+<div class="brand-line">{esc(p.brand)} {esc(p.model)}{variant}{(" • " + str(p.year)) if p.year else ""}</div>
+<div class="price-row"><span class="price">{fmt_price(p.cheapest_price)} جنيه</span>{old}{disc}</div>
+<div class="brand-line">{rating} • أرخص سعر في {esc(cheapest_store)}</div>
+<div class="actions"><a class="btn-mini btn-prices" href="{p.url_path}">عرض الأسعار</a><button class="btn-mini btn-fav" type="button" data-fav="{p.image_slug}">♡ مفضلة</button></div>
+</div></article>"""
+
+
+def build_category_index(cat):
+    products = CATEGORY_PRODUCTS[cat["slug"]]
+    brands = sorted({p.brand for p in products}, key=lambda b: b.lower())
+    brand_slugs = CAT_BRAND_SLUGS[cat["slug"]]
+    cheapest = min(p.cheapest_price for p in products)
+    updated = max(p.last_update for p in products)
+    brands_opts = "".join(
+        f'<option value="{esc(b)}">{esc(b)} '
+        f'({sum(1 for p in products if p.brand == b)})</option>'
+        for b in brands)
+    brand_links = "".join(
+        f'<a class="chip" href="/{cat["slug"]}/brand/{brand_slugs[b]}/">'
+        f'{esc(b)} ({sum(1 for p in products if p.brand == b)})</a>'
+        for b in brands)
+    # biggest discount first, then cheapest (sort select mirrors this)
+    ordered = sorted(products, key=lambda p: (-p.discount, p.cheapest_price))
+    cards = "".join(cat_card_html(p) for p in ordered)
+    filters_html = f"""<section class="deals-filters" aria-label="تصفية المنتجات">
+<div class="deals-filters-head"><h2>صفِّ حسب احتياجك</h2></div>
+<div class="deals-filters-row">
+<div class="field field-search"><label for="filter-q">ابحث بالاسم</label>
+<input type="search" id="filter-q" placeholder="ابحث…" aria-label="بحث سريع"></div>
+<div class="field"><label for="filter-brand">الماركة</label>
+<select id="filter-brand" aria-label="الماركة"><option value="">كل الماركات</option>{brands_opts}</select></div>
+<div class="field"><label for="filter-maxprice">أقصى سعر</label>
+<input type="number" id="filter-maxprice" placeholder="20000" min="0" aria-label="حد أقصى للسعر"></div>
+<div class="field"><label for="sort-by">ترتيب النتائج</label>
+<select id="sort-by" aria-label="ترتيب النتائج"><option value="discount" selected>الأكبر خصماً</option><option value="cheapest">الأرخص أولاً</option><option value="rating">الأعلى تقييماً</option><option value="latest">الأحدث تحديثاً</option><option value="newest">الأحدث (سنة الإصدار)</option></select></div>
+<label class="check"><input type="checkbox" id="filter-instock"> المتوفر فقط</label>
+<label class="check"><input type="checkbox" id="filter-favonly"> مفضلتي فقط</label>
+<span class="muted" id="results-count" data-unit="{esc(cat['unit_ar'])}">عرض {len(products)} {esc(cat['unit_ar'])}</span>
+</div>
+</section>"""
+    body = f"""<p class="muted"><a href="/">الرئيسية</a> › {esc(cat['name_ar'])}</p>
+<section class="page-hero" style="margin:0 -18px 20px;padding:22px 18px"><h1 style="margin:0">أسعار {esc(cat['name_ar'])} في مصر</h1>
+<p>{len(products)} منتجاً — يبدأ من {fmt_price(cheapest)} جنيه. آخر تحديث: {updated}.</p></section>
+<p>{esc(cat['intro_ar'])}</p>
+<div class="section-head"><h2>تسوق حسب الماركة</h2></div>
+<div class="chips">{brand_links}</div>
+{filters_html}
+<div class="grid" id="models-grid">{cards}</div>"""
+    ld = {"@context": "https://schema.org", "@type": "ItemList",
+          "name": f"أسعار {cat['name_ar']} في مصر",
+          "itemListElement": [{"@type": "ListItem", "position": i + 1,
+                               "url": BASE_URL + p.url_path,
+                               "name": p.name_ar}
+                              for i, p in enumerate(ordered[:10])]}
+    return page_shell(
+        f"أسعار {cat['name_ar']} في مصر — {SITE_NAME}",
+        f"قارن أسعار {len(products)} منتجاً من {cat['name_ar']} في جوميا مصر "
+        f"وأمازون مصر ونون مصر. يبدأ من {fmt_price(cheapest)} جنيه.",
+        f"{BASE_URL}/{cat['slug']}/", body, json_ld=ld,
+        og_image=cat_abs_image(ordered[0]) if ordered else None)
+
+
+def build_category_brand(cat, brand):
+    products = [p for p in CATEGORY_PRODUCTS[cat["slug"]] if p.brand == brand]
+    slug = CAT_BRAND_SLUGS[cat["slug"]][brand]
+    cheapest = min(p.cheapest_price for p in products)
+    updated = max(p.last_update for p in products)
+    ordered = sorted(products, key=lambda p: p.cheapest_price)
+    cards = "".join(cat_card_html(p) for p in ordered)
+    body = f"""<p class="muted"><a href="/">الرئيسية</a> › <a href="/{cat['slug']}/">{esc(cat['name_ar'])}</a> › {esc(brand)}</p>
+<section class="page-hero" style="margin:0 -18px 20px;padding:22px 18px"><h1 style="margin:0">أسعار {esc(cat['name_ar'])} {esc(brand)} في مصر</h1>
+<p>{len(products)} منتجاً — يبدأ من {fmt_price(cheapest)} جنيه. آخر تحديث: {updated}.</p></section>
+<div class="grid">{cards}</div>"""
+    ld = {"@context": "https://schema.org", "@type": "ItemList",
+          "name": f"أسعار {cat['name_ar']} {brand} في مصر",
+          "itemListElement": [{"@type": "ListItem", "position": i + 1,
+                               "url": BASE_URL + p.url_path,
+                               "name": p.name_ar}
+                              for i, p in enumerate(ordered)]}
+    return page_shell(
+        f"أسعار {cat['name_ar']} {brand} في مصر — {SITE_NAME}",
+        f"قارن أسعار {len(products)} منتجاً من {cat['name_ar']} {brand} في "
+        f"جوميا مصر وأمازون مصر ونون مصر. يبدأ من {fmt_price(cheapest)} جنيه.",
+        f"{BASE_URL}/{cat['slug']}/brand/{slug}/", body, json_ld=ld)
+
+
+def cat_faqs(p):
+    cheapest = p.offers[0]
+    cheapest_store = store_display_name(
+        norm(cc(cheapest, p.colmap, CAT_H["store"])))
+    seller = norm(cc(cheapest, p.colmap, CAT_H["seller"]))
+    seller_part = f" (البائع: {seller})" if seller else ""
+    faqs = [
+        (f"ما سعر {p.name_ar} في مصر؟",
+         f"أرخص سعر حالي هو {fmt_price(p.cheapest_price)} جنيه في "
+         f"{cheapest_store}{seller_part}، وآخر تحديث للسعر في "
+         f"{p.last_update}. السعر النهائي هو سعر المتجر وقت الشراء."),
+    ]
+    spec_bits = []
+    for header, label in p.cat["spec_fields"]:
+        v = norm(cc(cheapest, p.colmap, header))
+        if v:
+            spec_bits.append(f"{label}: {v}")
+    if spec_bits:
+        faqs.append((f"ما مواصفات {p.name_ar}؟", "، ".join(spec_bits) + "."))
+    faqs.append((f"ما الضمان على {p.name_ar}؟",
+                 norm(cc(cheapest, p.colmap, CAT_H["warranty"]))
+                 or "حسب سياسة المتجر والبائع."))
+    return faqs
+
+
+def build_category_product(p):
+    cat = p.cat
+    cheapest = p.offers[0]
+    cheapest_buy_url, _ck = cat_offer_buy_url(p, cheapest)
+    jumia_href = cat_jumia_href(p)
+    brand_slug = CAT_BRAND_SLUGS[cat["slug"]][p.brand]
+    rows_html = ""
+    for i, r in enumerate(p.offers):
+        price = num(cc(r, p.colmap, CAT_H["price"]))
+        old = num(cc(r, p.colmap, CAT_H["old_price"]))
+        disc = cat_offer_discount(r, p.colmap)
+        rating = num(cc(r, p.colmap, CAT_H["rating"]))
+        rc = int(num(cc(r, p.colmap, CAT_H["rating_count"]), 0) or 0)
+        buy_href, buy_store = cat_offer_buy_url(p, r)
+        rows_html += f"""<tr class="{'best-row' if i == 0 else ''}">
+<td>{'<span class="best-badge">الأرخص</span>' if i == 0 else ''} {esc(norm(cc(r, p.colmap, CAT_H['store'])))}</td>
+<td>{esc(norm(cc(r, p.colmap, CAT_H['seller'])))}</td>
+<td><strong>{fmt_price(price)} جنيه</strong></td>
+<td>{fmt_price(old) + ' جنيه' if old else '—'}</td>
+<td>{f'خصم {int(disc)}%' if disc else '—'}</td>
+<td>{esc(availability_ar(cc(r, p.colmap, CAT_H['availability'])))}</td>
+<td>{f'★ {rating} ({rc})' if rating else '—'}</td>
+<td><a class="buy-mini" href="{esc(buy_href)}" {SPONSORED} data-store="{buy_store or 'other'}" data-model="{p.image_slug}" data-event="buy-click">اشترِ الآن</a></td>
+</tr>"""
+    spec_rows = [("الماركة", p.brand), ("الموديل", p.model),
+                 ("المتغير", p.variant)]
+    for header, label in cat["spec_fields"]:
+        spec_rows.append((label, norm(cc(cheapest, p.colmap, header))))
+    spec_rows += [
+        ("اللون", norm(cc(cheapest, p.colmap, CAT_H["color"]))),
+        ("سنة الإصدار", norm(cc(cheapest, p.colmap, CAT_H["year"]))),
+        ("الضمان", norm(cc(cheapest, p.colmap, CAT_H["warranty"]))),
+        ("الشحن / التوصيل", norm(cc(cheapest, p.colmap, CAT_H["shipping"]))),
+    ]
+    spec_html = "".join(
+        f"<tr><td>{esc(k)}</td><td>{esc(v)}</td></tr>"
+        for k, v in spec_rows if v)
+    pros = split_list(cc(cheapest, p.colmap, CAT_H["pros"]))
+    cons = split_list(cc(cheapest, p.colmap, CAT_H["cons"]))
+    pros_html = ("<ul class='pros'>" + "".join(
+        f"<li>{esc(x)}</li>" for x in pros) + "</ul>") if pros else "<p>لا توجد مميزات مسجلة بعد.</p>"
+    cons_html = ("<ul class='cons'>" + "".join(
+        f"<li>{esc(x)}</li>" for x in cons) + "</ul>") if cons else "<p>لا توجد عيوب مسجلة بعد.</p>"
+    full_specs = norm(cc(cheapest, p.colmap, CAT_H["full_specs"]))
+    full_specs_html = ("<section class='card'><h2>المواصفات الكاملة</h2><p>"
+                       + esc(full_specs).replace("؛", "<br>")
+                       + "</p></section>") if full_specs else ""
+    others = [x for x in CATEGORY_PRODUCTS[cat["slug"]] if x.slug != p.slug]
+    alt_html = ""
+    if others:
+        alt = min(others, key=lambda x: (0 if x.brand == p.brand else 1,
+                                         abs(x.cheapest_price - p.cheapest_price)))
+        alt_html = (f'<section class="card"><h2>بديل بنفس السعر تقريباً</h2>'
+                    f'<div class="grid">{cat_card_html(alt)}</div></section>')
+    related = sorted([x for x in others if x.brand == p.brand],
+                     key=lambda x: abs(x.cheapest_price - p.cheapest_price))[:4]
+    rel_html = "".join(cat_card_html(x) for x in related)
+    _cheap_units = units_left(cc(cheapest, p.colmap, CAT_H["availability"]))
+    stock_alert_html = ""
+    if not p.in_stock or (_cheap_units is not None and _cheap_units <= 2):
+        note = ("هذا المنتج غير متوفر حالياً — اترك رقم واتساب وسنخبرك فور توفره."
+                if not p.in_stock else
+                "بقي عدد محدود جداً من هذا المنتج بأرخص سعر — اترك رقم "
+                "واتساب وسنخبرك فور توفر كمية جديدة.")
+        stock_alert_html = f"""<section class="card stock-alert-box"><h2>أخبرني عند التوفر</h2>
+<p>{note}</p>
+<form id="stock-alert-form" data-model="{p.image_slug}">
+<label for="stock-whatsapp">رقم الواتساب</label>
+<input type="tel" id="stock-whatsapp" dir="ltr" style="text-align:right" placeholder="مثال: 01012345678" required>
+<button class="btn" type="submit">أخبرني عند التوفر</button>
+</form>
+<p class="muted">سنراسلك على واتساب فقط عند توفر المنتج — لا رسائل دعائية.</p></section>"""
+    faqs = cat_faqs(p)
+    faq_html = "".join(
+        f"<details class='faq-item'><summary>{esc(q)}</summary><p>{esc(a)}</p></details>"
+        for q, a in faqs)
+    share_url = BASE_URL + p.url_path
+    share_text = quote_plus(
+        f"سعر {p.name_ar} في مصر: {fmt_price(p.cheapest_price)} جنيه — قارن الأسعار على {SITE_NAME}")
+    cheapest_store = store_display_name(
+        norm(cc(cheapest, p.colmap, CAT_H["store"])))
+    desc = (f"سعر {p.name_ar} في مصر: أرخص سعر {fmt_price(p.cheapest_price)} "
+            f"جنيه في {cheapest_store}. قارن الأسعار بين جوميا وأمازون ونون.")
+    check_no_forbidden(desc, f"category product {p.image_slug}")
+    offers_ld = []
+    for r in p.offers:
+        offers_ld.append({
+            "@type": "Offer",
+            "price": num(cc(r, p.colmap, CAT_H["price"])),
+            "priceCurrency": "EGP",
+            "availability": ("https://schema.org/InStock"
+                             if availability_in_stock(
+                                 cc(r, p.colmap, CAT_H["availability"]))
+                             else "https://schema.org/OutOfStock"),
+            "url": cat_offer_buy_url(p, r)[0],
+            "seller": {"@type": "Organization",
+                       "name": norm(cc(r, p.colmap, CAT_H["seller"]))
+                       or store_display_name(
+                           norm(cc(r, p.colmap, CAT_H["store"])))},
+        })
+    product_ld = {
+        "@context": "https://schema.org",
+        "@type": "Product", "name": p.name_ar,
+        "alternateName": p.name_en,
+        "image": cat_abs_image(p), "description": desc,
+        "brand": {"@type": "Brand", "name": p.brand},
+        "category": cat["name_ar"],
+        "offers": {"@type": "AggregateOffer",
+                   "lowPrice": p.cheapest_price,
+                   "highPrice": max(o["price"] for o in offers_ld),
+                   "priceCurrency": "EGP", "offerCount": len(offers_ld),
+                   "availability": ("https://schema.org/InStock" if p.in_stock
+                                    else "https://schema.org/OutOfStock"),
+                   "offers": offers_ld},
+    }
+    if p.rating and p.rating_count:
+        product_ld["aggregateRating"] = {
+            "@type": "AggregateRating", "ratingValue": p.rating,
+            "reviewCount": p.rating_count}
+    json_ld = [product_ld,
+               {"@context": "https://schema.org", "@type": "BreadcrumbList",
+                "itemListElement": [
+                    {"@type": "ListItem", "position": 1, "name": "الرئيسية",
+                     "item": BASE_URL + "/"},
+                    {"@type": "ListItem", "position": 2, "name": cat["name_ar"],
+                     "item": f"{BASE_URL}/{cat['slug']}/"},
+                    {"@type": "ListItem", "position": 3, "name": p.brand,
+                     "item": f"{BASE_URL}/{cat['slug']}/brand/{brand_slug}/"},
+                    {"@type": "ListItem", "position": 4, "name": p.name_ar,
+                     "item": share_url}]},
+               {"@context": "https://schema.org", "@type": "FAQPage",
+                "mainEntity": [{"@type": "Question", "name": q,
+                                "acceptedAnswer": {"@type": "Answer", "text": a}}
+                               for q, a in faqs]}]
+    _img_local, _img_remote, _img_ph = cat_resolve_image(p)
+    img = _img_local or _img_remote or "/images/placeholder.jpg?v=2"
+    variant_line = f" • {esc(p.variant)}" if p.variant else ""
+    body = f"""<p class="muted"><a href="/">الرئيسية</a> › <a href="/{cat['slug']}/">{esc(cat['name_ar'])}</a> › <a href="/{cat['slug']}/brand/{brand_slug}/">{esc(p.brand)}</a> › {esc(p.name_ar)}</p>
+<div class="product-top">
+<div class="product-img"><img src="{esc(img)}" alt="{esc(cat['singular_ar'])} {esc(p.name_ar)}" width="500" height="500"></div>
+<div>
+<h1>{esc(p.name_ar)}</h1>
+<p class="muted">{esc(p.name_en)} • {esc(p.brand)} {esc(p.model)}{variant_line}</p>
+<div class="price-row"><span class="price" style="font-size:2rem">{fmt_price(p.cheapest_price)} جنيه</span>
+{f'<span class="old-price">{fmt_price(p.old_price)} جنيه</span>' if p.old_price and p.old_price > p.cheapest_price else ''}
+{f'<span class="disc-badge">خصم {int(p.discount)}%</span>' if p.discount >= 5 else ''}</div>
+<p>{'★ ' + str(p.rating) + f' ({p.rating_count} تقييمات)' if p.rating else ''} • التوفر: {esc(availability_ar(cc(cheapest, p.colmap, CAT_H['availability'])))}</p>
+<p class="muted">آخر تحديث للسعر: <strong>{p.last_update}</strong> — المصدر: <a href="{esc(cheapest_buy_url)}" rel="nofollow noopener" target="_blank">صفحة المنتج في {esc(cheapest_store)}</a></p>
+{buy_buttons(p.image_slug, p.display, jumia_href, norm(cc(cheapest, p.colmap, CAT_H['store'])))}
+<div class="share-row">
+<a class="share-wa" href="https://wa.me/?text={share_text}%20{quote_plus(share_url)}" rel="nofollow noopener" target="_blank">مشاركة واتساب</a>
+<a class="share-tg" href="https://t.me/share/url?url={quote_plus(share_url)}&amp;text={share_text}" rel="nofollow noopener" target="_blank">مشاركة تليجرام</a>
+<a class="share-fb" href="https://www.facebook.com/sharer/sharer.php?u={quote_plus(share_url)}" rel="nofollow noopener" target="_blank">مشاركة فيسبوك</a>
+<button class="btn-mini btn-fav" type="button" data-fav="{p.image_slug}">♡ مفضلة</button>
+</div>
+</div></div>
+{ad_slot("in_product")}
+<section class="card"><h2>كل العروض على {esc(p.name_ar)} — من الأرخص</h2>
+<p class="muted">فرق السعر بين أرخص وأغلى عرض: {fmt_price(max(o['price'] for o in offers_ld) - p.cheapest_price)} جنيه ({round((max(o['price'] for o in offers_ld) - p.cheapest_price) / p.cheapest_price * 100, 1)}%).</p>
+<div style="overflow-x:auto"><table class="offers"><thead><tr><th>المتجر</th><th>البائع</th><th>السعر</th><th>قبل الخصم</th><th>الخصم</th><th>التوفر</th><th>التقييم</th><th>شراء</th></tr></thead><tbody>{rows_html}</tbody></table></div>
+<p class="muted">الأسعار استرشادية وتُحدَّث كل ساعة. السعر النهائي هو سعر المتجر وقت الشراء.</p></section>
+{stock_alert_html}
+<section class="card"><h2>المواصفات الكاملة</h2><table class="spec-table">{spec_html}</table></section>
+{full_specs_html}
+<section class="card"><h2>المميزات والعيوب</h2><h3>المميزات</h3>{pros_html}<h3>العيوب</h3>{cons_html}</section>
+<section class="install-box"><h2>حاسبة التقسيط</h2>
+<label for="inst-price">سعر المنتج (جنيه)</label>
+<input type="number" id="inst-price" value="{int(p.cheapest_price)}" min="0">
+<label for="inst-months">مدة التقسيط</label>
+<select id="inst-months"><option value="6">6 أشهر</option><option value="12" selected>12 شهراً</option><option value="18">18 شهراً</option><option value="24">24 شهراً</option></select>
+<p class="install-result" id="inst-result"></p>
+<p class="muted">أرقام تقريبية للاسترشاد فقط؛ القسط الفعلي والفوائد حسب البنك أو المتجر وقت الشراء.</p></section>
+{alt_html}
+<section class="card"><h2>أسئلة شائعة عن {esc(p.name_ar)}</h2>{faq_html}</section>
+<section class="card"><h2>أبلغ عن سعر غير صحيح</h2>
+<p>وجدت سعراً مختلفاً في المتجر؟ أخبرنا وسنراجعه فوراً.</p>
+<form id="report-form" data-model="{p.image_slug}">
+<label for="report-price">السعر الصحيح الذي وجدته (جنيه) — اختياري</label>
+<input type="number" id="report-price" min="0">
+<label for="report-note">ملاحظاتك</label>
+<textarea id="report-note" placeholder="مثال: السعر في جوميا الآن مختلف عن المعروض هنا"></textarea>
+<button class="btn" type="submit">أرسل البلاغ</button>
+</form></section>
+{f'<div class="section-head"><h2>{esc(cat["name_ar"])} {esc(p.brand)} أخرى</h2></div><div class="grid">{rel_html}</div>' if related else ''}"""
+    return page_shell(
+        f"سعر {p.name_ar} في مصر {p.last_update[:4]} | {SITE_NAME}",
+        desc, share_url, body, json_ld=json_ld, og_image=cat_abs_image(p))
+
+
+def categories_home_html():
+    """Homepage «تسوق حسب القسم» section — empty string while no
+    category has products, so the homepage stays byte-identical."""
+    if not ACTIVE_CATEGORIES:
+        return ""
+    cards = ""
+    for cat in ACTIVE_CATEGORIES:
+        products = CATEGORY_PRODUCTS[cat["slug"]]
+        cheapest = min(p.cheapest_price for p in products)
+        cards += (
+            f'<a class="brand-card" href="/{cat["slug"]}/">'
+            f'<span class="brand-card-name">{esc(cat["name_ar"])}</span>'
+            f'<span class="brand-card-count">{len(products)} منتجاً — '
+            f'يبدأ من {fmt_price(cheapest)} جنيه</span></a>')
+    return (f'<div class="section-head"><h2>{sec_icon("tag")} تسوق حسب القسم</h2></div>'
+            f'<div class="brand-logo-grid">{cards}</div>')
+
+
+def categories_json():
+    """Search index for category products (data/categories.json),
+    kept separate from products.json so phone search/compare/budget
+    keep their exact current shape."""
+    out = []
+    for cat in ACTIVE_CATEGORIES:
+        for p in CATEGORY_PRODUCTS[cat["slug"]]:
+            _l, _r, _ph = cat_resolve_image(p)
+            line = p.brand + (f" • {p.variant}" if p.variant else "")
+            out.append({
+                "slug": p.image_slug, "name": p.name_ar,
+                "name_en": p.name_en, "brand": p.brand, "model": p.model,
+                "variant": p.variant, "price": p.cheapest_price,
+                "old_price": p.old_price, "discount": p.discount,
+                "rating": p.rating, "rating_count": p.rating_count,
+                "in_stock": p.in_stock, "year": p.year,
+                "image": _l or _r, "url": p.url_path,
+                "category": cat["slug"], "category_ar": cat["name_ar"],
+                "line": line,
+            })
+    return out
 
 
 # ------------------------------------------------------------------- index
@@ -1054,6 +1641,15 @@ def build_index():
 <a class="btn" href="/deals/white-friday/">شوف كل العروض</a></div></section>"""
                  if white_friday_active() else "")
     body = wf_banner + body
+    # Category sections (ACs/appliances/TVs) sit right before the
+    # request-a-product form; empty string while inactive.
+    _cat_home = categories_home_html()
+    if _cat_home:
+        _marker = '<section class="card" style="margin-top:26px">'
+        if _marker in body:
+            body = body.replace(_marker, _cat_home + _marker, 1)
+        else:
+            body = body + _cat_home
     body_cls = f"layout-{HOME_LAYOUT}" + (f" theme-{HOME_THEME}" if HOME_THEME else "")
     return page_shell(
         f"{SITE_NAME} | قارن أسعار الهواتف في مصر — جوميا وأمازون ونون",
@@ -2532,6 +3128,53 @@ def build_budget_band(limit):
 
 
 def build_search():
+    if ACTIVE_CATEGORIES:
+        # Extended search: phones (products.json) + category products
+        # (categories.json) merged. Only emitted once a category is
+        # live, so the phones-only search page stays byte-identical.
+        body = """<h1>ابحث في عروض أونلاين</h1>
+<p>أو جرّب <a href="/search/specs/">البحث بالمواصفات</a> — بطارية، كاميرا، رام، تخزين وسعر.</p>
+<form class="search-box" onsubmit="return false">
+<input type="search" id="search-q" placeholder="ابحث عن منتج أو ماركة…" aria-label="بحث">
+</form>
+<div id="search-results" style="margin-top:18px"></div>
+<script>
+(function () {
+  var q = new URLSearchParams(location.search).get('q') || '';
+  var input = document.getElementById('search-q');
+  var out = document.getElementById('search-results');
+  input.value = q;
+  Promise.all([
+    fetch('/data/products.json').then(function (r) { return r.json(); }),
+    fetch('/data/categories.json').then(function (r) { return r.json(); }).catch(function () { return []; })
+  ]).then(function (res) {
+    var all = res[0].map(function (p) {
+      return { name: p.name, name_en: p.name_en, brand: p.brand, model: p.model,
+               price: p.price, image: p.image, url: p.url || ('/mobiles/' + p.slug + '/'),
+               line: p.brand + ' • ' + p.storage + ' / ' + p.ram };
+    }).concat(res[1]);
+    function render() {
+      var term = input.value.trim().toLowerCase();
+      if (!term) { out.innerHTML = '<p>اكتب اسم منتج أو ماركة للبحث.</p>'; return; }
+      var list = all.filter(function (p) {
+        return (p.name + ' ' + p.name_en + ' ' + p.brand + ' ' + p.model).toLowerCase().indexOf(term) !== -1;
+      }).slice(0, 20);
+      out.innerHTML = list.length
+        ? '<div class="grid">' + list.map(function (p) {
+            return '<article class="pcard"><a href="' + p.url + '"><img src="' + (p.image || '/images/placeholder.jpg?v=2') + '" alt="' + p.name + '" loading="lazy" width="500" height="500"></a><div class="pcard-body"><h3><a href="' + p.url + '">' + p.name + '</a></h3>' +
+              '<div class="price-row"><span class="price">' + p.price.toLocaleString('en-US') + ' جنيه</span></div>' +
+              '<div class="brand-line">' + p.line + '</div>' +
+              '<div class="actions"><a class="btn-mini btn-prices" href="' + p.url + '">عرض السعر</a></div></div></article>';
+          }).join('') + '</div>'
+        : '<p>لا توجد نتائج مطابقة لـ "' + input.value + '". جرّب اسماً آخر، أو <a href="/contact/">اطلب المنتج</a> وسنضيفه.</p>';
+    }
+    input.addEventListener('input', render);
+    render();
+  });
+})();
+</script>"""
+        return page_shell("بحث | " + SITE_NAME, "ابحث عن أي منتج في عروض أونلاين.",
+                          BASE_URL + "/search/", body, noindex=True)
     body = """<h1>ابحث في عروض أونلاين</h1>
 <p>أو جرّب <a href="/search/specs/">البحث بالمواصفات</a> — بطارية، كاميرا، رام، تخزين وسعر.</p>
 <form class="search-box" onsubmit="return false">
@@ -2696,6 +3339,14 @@ def write_sitemap(pages_meta, news_posts):
             entry += (f"<image:image><image:loc>{esc(img)}</image:loc>"
                       + (f"<image:title>{esc(m.name_ar)}</image:title>" if m else "")
                       + "</image:image>")
+        elif loc in CAT_SITEMAP_IMAGES:
+            image_slug, title = CAT_SITEMAP_IMAGES[loc]
+            img_file = SITE / "images" / "products" / f"{image_slug}.jpg"
+            img = (f"{BASE_URL}/images/products/{image_slug}.jpg"
+                   if img_file.exists()
+                   else f"{BASE_URL}/images/placeholder.jpg?v=2")
+            entry += (f"<image:image><image:loc>{esc(img)}</image:loc>"
+                      f"<image:title>{esc(title)}</image:title></image:image>")
         entry += "</url>"
         urls.append(entry)
     (SITE / "sitemap.xml").write_text(
@@ -2736,7 +3387,7 @@ def write_manifest():
                    "purpose": "any maskable"}],
     }, ensure_ascii=False, indent=2), encoding="utf-8")
     (SITE / "sw.js").write_text(
-        "const CACHE='r3de-v13';const CORE=['/','/assets/style.css','/assets/app.js',"
+        "const CACHE='r3de-v14';const CORE=['/','/assets/style.css','/assets/app.js',"
         "'/assets/logo.png','/assets/icon-192.png','/assets/icon-512.png'];\n"
         "self.addEventListener('install',e=>{e.waitUntil(caches.open(CACHE).then(c=>c.addAll(CORE)).then(()=>self.skipWaiting()));});\n"
         "self.addEventListener('activate',e=>{e.waitUntil(caches.keys().then(ks=>Promise.all(ks.filter(k=>k!==CACHE).map(k=>caches.delete(k)))).then(()=>self.clients.claim()));});\n"
@@ -2821,6 +3472,19 @@ def main():
     for b in BRANDS:
         emit(f"brand/{BRAND_SLUGS[b]}/index.html", build_brand(b))
     emit("brands/index.html", build_brands_index())
+    # Generic categories: index + brand pages + product pages, only for
+    # categories that actually have products (inactive = no pages).
+    for cat in ACTIVE_CATEGORIES:
+        emit(f"{cat['slug']}/index.html", build_category_index(cat))
+        for brand in sorted(CAT_BRAND_SLUGS[cat["slug"]],
+                            key=lambda b: b.lower()):
+            emit(f"{cat['slug']}/brand/{CAT_BRAND_SLUGS[cat['slug']][brand]}"
+                 f"/index.html", build_category_brand(cat, brand))
+        for p in CATEGORY_PRODUCTS[cat["slug"]]:
+            emit(f"{cat['slug']}/{p.slug}/index.html",
+                 build_category_product(p))
+            CAT_SITEMAP_IMAGES[BASE_URL + p.url_path] = (p.image_slug,
+                                                         p.name_ar)
     emit("deals/index.html", build_deals_page())
     emit("deals/white-friday/index.html", build_white_friday_page())
     emit("coupons/index.html", build_coupons())
@@ -2860,6 +3524,10 @@ def main():
     # data + pwa
     (SITE / "data" / "products.json").write_text(
         json.dumps(products_json(), ensure_ascii=False), encoding="utf-8")
+    if ACTIVE_CATEGORIES:
+        (SITE / "data" / "categories.json").write_text(
+            json.dumps(categories_json(), ensure_ascii=False),
+            encoding="utf-8")
     write_manifest()
     write_redirects_conf()
 
@@ -2907,6 +3575,10 @@ def main():
         (SITE / (INDEXNOW_KEY + ".txt")).write_text(INDEXNOW_KEY, encoding="utf-8")
 
     print(f"models: {len(MODELS)}  offers: {len(ROWS)}  brands: {len(BRANDS)}")
+    for cat in CATEGORIES:
+        n = len(CATEGORY_PRODUCTS[cat["slug"]])
+        print(f"category {cat['slug']}: {n} product(s)"
+              + ("" if n else " (inactive — no data)"))
     print(f"product pages: {len(MODELS)}  brand pages: {len(BRANDS)}  "
           f"guides: {len(guides)} ({len(published_guide_locs)} published, "
           f"{len(guides) - len(published_guide_locs)} drafts, noindex)  "
