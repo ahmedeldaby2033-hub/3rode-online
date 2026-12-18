@@ -58,6 +58,16 @@ RAW = DATA / "raw"
 SITE = BASE / "site"
 TODAY = date.today().isoformat()          # 2026-11-19
 TODAY_AR = "19 نوفمبر 2026"
+# White Friday 2026 season end: after this date the seasonal page,
+# homepage banner and /deals/ link retire automatically, so stale
+# snapshot prices/stock never stay live past the season.
+WHITE_FRIDAY_END = "2026-11-27"
+
+
+def white_friday_active():
+    return TODAY <= WHITE_FRIDAY_END
+
+
 SPONSORED = affiliate_link_attrs()        # rel="sponsored noopener" target="_blank"
 
 FORBIDDEN_WORDS = ["وهمي", "مزيف", "خدعة", "احتيال"]
@@ -1038,10 +1048,11 @@ def build_index():
     # /deals/white-friday/ at all — only /deals/ linked it. The countdown
     # span is driven by assets/app.js; app.js hides the banner once the
     # date passes, so it expires by itself after 27 Nov 2026.
-    wf_banner = """<section class="wf-banner" aria-label="عروض الجمعة البيضاء">
+    wf_banner = ("""<section class="wf-banner" aria-label="عروض الجمعة البيضاء">
 <div class="container wide"><strong>🔥 الجمعة البيضاء — خصومات حتى 85% من جوميا</strong>
 <span class="countdown" data-countdown="2026-11-27"></span>
 <a class="btn" href="/deals/white-friday/">شوف كل العروض</a></div></section>"""
+                 if white_friday_active() else "")
     body = wf_banner + body
     body_cls = f"layout-{HOME_LAYOUT}" + (f" theme-{HOME_THEME}" if HOME_THEME else "")
     return page_shell(
@@ -1476,10 +1487,11 @@ def build_deals_page():
 <span class="muted" id="results-count">عرض {len(MODELS)} هاتفاً</span>
 </div>
 </section>"""
+    wf_link = ('<h2><a href="/deals/white-friday/">عروض الجمعة البيضاء 2026 — 15 منتجاً بخصومات حتى 85%</a></h2>\n'
+               if white_friday_active() else "")
     body = f"""<p class="muted"><a href="/">الرئيسية</a> › أفضل العروض</p>
 <h1>أفضل العروض 2026</h1>
-<h2><a href="/deals/white-friday/">عروض الجمعة البيضاء 2026 — 15 منتجاً بخصومات حتى 85%</a></h2>
-<p>أقوى عروض وتخفيضات الهواتف في مصر لعام 2026 — قارن أسعار {len(MODELS)} هاتفاً في جوميا مصر وأمازون مصر ونون مصر، وصفِّ النتائج بالمارة والرام والتخزين والسعر ودعم 5G لتصل إلى أفضل صفقة بأسرع وقت.</p>
+{wf_link}<p>أقوى عروض وتخفيضات الهواتف في مصر لعام 2026 — قارن أسعار {len(MODELS)} هاتفاً في جوميا مصر وأمازون مصر ونون مصر، وصفِّ النتائج بالمارة والرام والتخزين والسعر ودعم 5G لتصل إلى أفضل صفقة بأسرع وقت.</p>
 {filters_html}
 <div class="grid" id="models-grid">{cards}</div>
 {DEALS_RESET_SCRIPT}"""
@@ -1503,7 +1515,18 @@ def build_white_friday_page():
     2026-11-25 10:17 EET — see data/white-friday.json. Jumia-only buy
     buttons (Sheet2 has no per-product affiliate column); links carry
     rel="sponsored". Static snapshot: prices/stock may change on the
-    store, so the page states its verification date."""
+    store, so the page states its verification date. After
+    WHITE_FRIDAY_END it becomes an "ended" notice (no snapshot prices
+    or buy buttons, noindex, out of the sitemap) so the URL survives
+    for next season without misleading visitors."""
+    if not white_friday_active():
+        body = """<p class="muted"><a href="/">الرئيسية</a> › <a href="/deals/">أفضل العروض</a> › الجمعة البيضاء</p>
+<h1>انتهت عروض الجمعة البيضاء 2026</h1>
+<p>عروض الجمعة البيضاء 2026 انتهت، والأسعار اللي كانت معروضة هنا كانت لقطة بتاريخ 25 نوفمبر 2026 فشيلناها عشان ما تضلّلش حد. تابع <a href="/deals/">أفضل العروض الحالية</a> و<a href="/coupons/">كوبونات الخصم</a> لأحدث الأسعار.</p>"""
+        return page_shell(
+            f"انتهت عروض الجمعة البيضاء 2026 — {SITE_NAME}",
+            "انتهت عروض الجمعة البيضاء 2026. تابع أفضل العروض الحالية وكوبونات الخصم على عروض أونلاين لأحدث أسعار الهواتف في مصر.",
+            f"{BASE_URL}/deals/white-friday/", body, noindex=True)
     data = load_json(DATA / "white-friday.json")
     items = sorted(data.get("items", []), key=lambda i: -(i.get("save") or 0))
     cards = ""
@@ -2849,6 +2872,8 @@ def main():
                     if ("/guides/" not in loc or loc in published_guide_locs)
                     and loc not in example_news_locs
                     and "/compare/" not in loc
+                    and (white_friday_active()
+                         or "/deals/white-friday/" not in loc)
                     and not loc.rstrip("/").endswith("/search")}
     write_sitemap(sitemap_meta,
                   # Audit 2026-11-25: example posts stay out of both sitemaps.
